@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stem Splitter</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">◉</span> Stem Splitter</div>
+  <a class="new-btn hidden" id="newBtn" href="/">+ Nueva canción</a>
+</header>
+
+<main>
+  <!-- 1. Subida -->
+  <section id="uploadView" class="card">
+    <h1>Separa tu canción en pistas</h1>
+    <p class="muted">Hasta 20 pistas: voz principal y coros; bajo, guitarra, piano, sintes, órgano, cuerdas, metales y vientos; la batería pieza a pieza (bombo, caja, toms, hi‑hat, ride, crash); pandereta, congas y otras percusiones; y una pista de efectos y ambiente. Todas se descargan en WAV.</p>
+
+    <label id="drop" class="drop">
+      <input type="file" id="fileInput" accept="audio/*,.wav,.mp3,.flac,.m4a,.aac,.ogg,.aiff,.aif,.wma,.opus">
+      <div class="drop-icon">♫</div>
+      <div><strong>Arrastra tu canción aquí</strong> o haz clic para elegir</div>
+      <div class="muted small">WAV, FLAC, MP3, M4A, OGG, AIFF… (mejor calidad de entrada = mejor separación)</div>
+      <div id="fileName" class="file-name"></div>
+    </label>
+
+    <div class="modes">
+      <label class="mode">
+        <input type="radio" name="mode" value="max" checked>
+        <div>
+          <strong>Máxima calidad</strong>
+          <span class="muted small">Modelos especializados para cada parte: voces (BS‑Roformer), voz principal y coros (Mel‑Roformer), bajo, guitarra y piano (BS‑Roformer‑SW), percusión e instrumentos (MVSep Mega 53) y piezas de batería (DrumSep). Separa voz principal y coros. Unas 3–4 veces más lento.</span>
+        </div>
+      </label>
+      <label class="mode">
+        <input type="radio" name="mode" value="fast">
+        <div>
+          <strong>Rápido</strong>
+          <span class="muted small">Una sola pasada de MVSep Mega 53 más DrumSep. Las mismas pistas, pero con las voces juntas en una. La percusión y los efectos salen igual de bien, y el bajo, la guitarra y el piano algo peor.</span>
+        </div>
+      </label>
+    </div>
+
+    <button id="startBtn" class="primary" disabled>Separar pistas</button>
+    <div id="uploadErr" class="error hidden"></div>
+  </section>
+
+  <!-- 2. Progreso -->
+  <section id="progressView" class="card hidden">
+    <h2 id="progTitle">Procesando…</h2>
+    <p class="muted small" id="progSub"></p>
+    <div class="bar"><div class="bar-fill" id="progBar"></div></div>
+    <ol id="stageList" class="stages"></ol>
+    <div id="progErr" class="error hidden"></div>
+  </section>
+
+  <!-- 3. Resultado: mezclador -->
+  <section id="mixerView" class="hidden">
+    <div class="card transport">
+      <div class="song">
+        <div class="song-title" id="songTitle"></div>
+        <div class="muted small" id="songMeta"></div>
+      </div>
+      <div class="controls">
+        <button id="playAllBtn" class="round primary" title="Reproducir todas juntas (barra espaciadora)">▶</button>
+        <button id="stopBtn" class="round" title="Detener y volver al inicio">■</button>
+        <div class="time"><span id="curTime">0:00</span> / <span id="durTime">0:00</span></div>
+      </div>
+      <input type="range" id="seek" class="seek" min="0" max="1000" value="0" step="1">
+      <div class="transport-actions">
+        <button id="unsoloBtn" class="ghost">Quitar solo / mute</button>
+        <label class="muted small master">Master <input type="range" id="masterVol" min="0" max="1" step="0.01" value="1"></label>
+        <button id="deleteBtn" class="ghost" title="Borra esta canción y sus pistas del disco">🗑 Borrar del disco</button>
+        <a id="zipBtn" class="btn primary" href="#">⬇ Descargar todas (ZIP)</a>
+      </div>
+      <div id="loadingNote" class="muted small"></div>
+    </div>
+
+    <div id="trackGroups"></div>
+  </section>
+</main>
+
+<template id="trackTpl">
+  <div class="track">
+    <div class="t-head">
+      <span class="dot"></span>
+      <div class="t-label">
+        <div class="t-name"></div>
+        <div class="t-hint muted"></div>
+        <span class="badge silent hidden" title="Esta pista casi no tiene señal">casi vacía</span>
+      </div>
+    </div>
+    <canvas class="wave"></canvas>
+    <div class="t-ctrl">
+      <button class="sq play-one" title="Escuchar solo esta pista">▶</button>
+      <button class="sq mute" title="Silenciar (M)">M</button>
+      <button class="sq solo" title="Solo (S)">S</button>
+      <input type="range" class="vol" min="0" max="1.5" step="0.01" value="1" title="Volumen">
+      <a class="btn sq dl" title="Descargar WAV" download>⬇ WAV</a>
+    </div>
+  </div>
+</template>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

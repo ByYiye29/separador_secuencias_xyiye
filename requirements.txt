@@ -1,0 +1,11 @@
+# En equipos con GPU NVIDIA, instala antes torch con CUDA (ver README)
+torch
+torchaudio
+audio-separator[cpu]
+fastapi
+uvicorn[standard]
+python-multipart
+numpy
+soundfile
+audioread
+librosa

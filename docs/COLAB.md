@@ -4,13 +4,15 @@
 
 Google Colab presta una **GPU gratuita**. Con ella el separador trabaja en **máxima calidad** (solapamiento 4, bloques nativos, fp16) y una canción de 4 minutos tarda unos minutos en lugar de horas. En tu ordenador no se instala ni se guarda nada: los modelos (≈4 GB) se descargan en la máquina de Google y desaparecen al cerrar.
 
-## Pasos
+## Pasos en Colab gratis (subir la canción y descargar el paquete)
 
-1. Abre el enlace de arriba con tu cuenta de Google (desde LibreTracks: **Archivo → Herramientas → Separar canción en pistas → Abrir en Google Colab**).
-2. Pulsa **Ctrl+F9** (en Mac, **⌘+F9**), o **Entorno de ejecución → Ejecutar todas**. La GPU T4 ya viene elegida en el cuaderno. La primera vez, si Colab avisa de que el cuaderno no es de Google, pulsa "Ejecutar de todos modos".
-3. A los ~5 minutos aparece el recuadro **"✅ Tu separador está listo"**. Pulsa **"📋 Copiar enlace"**.
-4. Pega el enlace en la primera casilla de la ventana de LibreTracks: guarda la dirección y la clave y **se conecta solo**. (Ese mismo enlace, abierto en el navegador, muestra la web completa del separador.)
-5. **Deja la pestaña de Colab abierta** mientras trabajas.
+1. Abre el enlace de arriba con tu cuenta de Google.
+2. Pulsa **Ctrl+F9** (en Mac, **⌘+F9**), o **Entorno de ejecución → Ejecutar todas**. La GPU T4 ya viene elegida. La primera vez, si Colab avisa de que el cuaderno no es de Google, pulsa "Ejecutar de todos modos".
+3. En el **paso 5** pulsa **"Elegir archivos"** y elige la canción (o varias). Verás el porcentaje mientras se separa.
+4. Al terminar se descarga un **.ltpkg** (audio FLAC sin pérdida). En LibreTracks: **Archivo → Importar canción** y elígelo.
+5. Para otra canción, pulsa ▶ solo en el paso 5. Deja la pestaña abierta y a la vista mientras se separa.
+
+**Por qué así y no con un enlace:** las normas de Colab gratis restringen "conectarse a proxies remotos" y "usar una interfaz web en lugar del cuaderno", y Google cierra esas sesiones sin avisar. El enlace para que LibreTracks se conecte solo (paso 6) funciona en Kaggle o en Colab con unidades de pago.
 
 ## Bueno saber
 

@@ -254,8 +254,11 @@ def _total_ram_gb() -> float:
 _cache = os.environ.get("STEM_CACHE_MODELS", "auto").lower()
 # En GPU no se guardan por defecto: todos juntos no caben en la memoria de vídeo
 # (una T4 de Colab tiene 15 GB) y volver a cargarlos solo cuesta unos segundos.
-CACHE_MODELS = _cache in ("1", "true", "yes") or (
-    _cache == "auto" and DEVICE_KIND != "cuda" and _total_ram_gb() >= 12)
+# (STEM_CACHE_MODELS=1 solo vale para CPU/Mac; en GPU hay que pedirlo con STEM_CACHE_GPU=1.)
+if DEVICE_KIND == "cuda":
+    CACHE_MODELS = os.environ.get("STEM_CACHE_GPU") == "1"
+else:
+    CACHE_MODELS = _cache in ("1", "true", "yes") or (_cache == "auto" and _total_ram_gb() >= 12)
 
 
 def precision_name() -> str:

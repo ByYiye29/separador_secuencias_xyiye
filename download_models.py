@@ -1,13 +1,18 @@
-"""Descarga por adelantado todos los modelos (≈4 GB) a ./models."""
+"""Descarga por adelantado todos los modelos (≈4 GB) a ./models (o a STEM_MODEL_DIR)."""
 import logging
+import os
 from pathlib import Path
+
+# Solo hay que descargarlos: se cargan en CPU para no tocar la GPU, que puede
+# estar ocupada por un servidor ya arrancado (en Colab, al volver a ejecutar todo).
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
 
 from audio_separator.separator import Separator
 
 import separator_pipeline as sp
 
-MODELS = Path(__file__).resolve().parent / "models"
-MODELS.mkdir(exist_ok=True)
+MODELS = Path(os.environ.get("STEM_MODEL_DIR") or Path(__file__).resolve().parent / "models")
+MODELS.mkdir(parents=True, exist_ok=True)
 
 for m in (sp.M_VOCALS, sp.M_KARAOKE, sp.M_SW6, sp.M_DRUMSEP):
     print(f"→ {m}")

@@ -6,17 +6,15 @@ Google Colab presta una **GPU gratuita**. Con ella el separador trabaja en **má
 
 ## Pasos
 
-1. Abre el enlace de arriba con tu cuenta de Google.
-2. **Entorno de ejecución → Cambiar tipo de entorno de ejecución → GPU T4 → Guardar.**
-3. **Entorno de ejecución → Ejecutar todas.** Si Colab avisa de que el cuaderno no es de Google, pulsa "Ejecutar de todos modos".
-4. A los ~5 minutos, la última celda muestra:
-   - **Web del separador:** un enlace `https://….trycloudflare.com/?token=…` que abre la interfaz completa.
-   - **Para LibreTracks:** la dirección y el token. En LibreTracks, **Archivo → Herramientas → Separar canción en pistas**, pega los dos y ya puedes separar canciones y mandarlas al setlist sin salir de la app.
+1. Abre el enlace de arriba con tu cuenta de Google (desde LibreTracks: **Archivo → Herramientas → Separar canción en pistas → Abrir en Google Colab**).
+2. Pulsa **Ctrl+F9** (en Mac, **⌘+F9**), o **Entorno de ejecución → Ejecutar todas**. La GPU T4 ya viene elegida en el cuaderno. La primera vez, si Colab avisa de que el cuaderno no es de Google, pulsa "Ejecutar de todos modos".
+3. A los ~5 minutos aparece el recuadro **"✅ Tu separador está listo"**. Pulsa **"📋 Copiar enlace"**.
+4. Pega el enlace en la primera casilla de la ventana de LibreTracks: guarda la dirección y la clave y **se conecta solo**. (Ese mismo enlace, abierto en el navegador, muestra la web completa del separador.)
 5. **Deja la pestaña de Colab abierta** mientras trabajas.
 
 ## Bueno saber
 
-- **La dirección cambia en cada sesión.** Cada vez que ejecutes el cuaderno, copia la nueva dirección y el token en LibreTracks.
+- **El enlace cambia en cada sesión.** Cada vez que ejecutes el cuaderno, copia el enlace nuevo y pégalo en LibreTracks. Si la sesión terminó, LibreTracks lo avisa al abrir la ventana.
 - **Límites del plan gratuito:** Colab desconecta tras un rato sin actividad (unos 90 minutos) y las sesiones duran como mucho unas 12 horas. Algunos días puede no haber GPU libre; inténtalo más tarde. Al desconectarse se pierden las canciones procesadas: descárgalas o envíalas a LibreTracks antes.
 - **Privacidad:** el token aleatorio impide que otra persona use tu separador aunque conozca la dirección.
 - **Alternativa también gratuita:** Kaggle Notebooks ofrece unas 30 h de GPU a la semana (hay que verificar la cuenta con un teléfono para activar internet y la GPU). El mismo cuaderno funciona con pequeños cambios de rutas (`/kaggle/working` en lugar de `/content`).

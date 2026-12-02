@@ -87,8 +87,10 @@ class RoformerModel:
         # El checkpoint viene en fp16 y, con assign=True, el modelo hereda ese tipo.
         # La CPU no acelera fp16 (va en un solo núcleo y ~50x más lento): se pasa a fp32.
         # En GPU NVIDIA se usa fp16 (rápido y la mitad de memoria).
+        # En GPU NVIDIA: autocast fp16 (las capas pesadas en fp16, la STFT en fp32).
+        # Convertir el modelo entero con .half() rompería la STFT (ventana fp32).
         self.half = self.device.type == "cuda" and os.environ.get("STEM_FP32") != "1"
-        self.model = (self.model.half() if self.half else self.model.float()).eval().to(self.device)
+        self.model = self.model.float().eval().to(self.device)
         hop = self.cfg["model"].get("stft_hop_length", 512)
         dim_t = self.cfg.get("inference", {}).get("dim_t") or self.cfg["audio"].get("dim_t", 801)
         self.chunk = int(hop * (dim_t - 1))
@@ -150,12 +152,14 @@ class RoformerModel:
         out = torch.zeros((S, 2, total), dtype=torch.float32, device=self.device)
         cnt = torch.zeros((total,), dtype=torch.float32, device=self.device)
         xt = torch.from_numpy(x).to(self.device)
-        dtype = torch.float16 if self.half else torch.float32
+        from contextlib import nullcontext
+        amp = torch.autocast("cuda", dtype=torch.float16) if self.half else nullcontext()
         for i, s in enumerate(starts):
             if on_progress:
                 on_progress(i / len(starts))
-            part = xt[:, s:s + C].unsqueeze(0).to(dtype)
-            y = self.model(part)[0].float()  # (S, 2, C)
+            part = xt[:, s:s + C].unsqueeze(0)
+            with amp:
+                y = self.model(part)[0].float()  # (S, 2, C)
             if y.dim() == 2:  # un solo stem
                 y = y.unsqueeze(0)
             L = min(C, y.shape[-1])

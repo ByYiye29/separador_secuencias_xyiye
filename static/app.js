@@ -887,6 +887,16 @@ function initForm() {
 /* Inicio                                                              */
 /* ------------------------------------------------------------------ */
 (async function init() {
+  // Enlace con ?token=… (p. ej. el que imprime el cuaderno de Colab): se guarda
+  // y se quita de la barra de direcciones para que no quede a la vista.
+  const params = new URLSearchParams(location.search);
+  const urlToken = params.get("token");
+  if (urlToken) {
+    store.set("apiToken", urlToken);
+    params.delete("token");
+    const q = params.toString();
+    history.replaceState(null, "", location.pathname + (q ? "?" + q : "") + location.hash);
+  }
   bindFormEvents();
   try { await loadInfo(); initForm(); } catch {}
   $$("#jobFilter button")[0].classList.add("on");

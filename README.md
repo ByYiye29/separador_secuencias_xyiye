@@ -2,6 +2,13 @@
 
 Web app y API para subir una canción y separarla en pistas individuales (WAV o FLAC), con los mejores modelos abiertos de separación que existen (comunidad UVR / `audio-separator` y MVSep Mega). Se integra con **LibreTracks**: con un botón, la canción separada entra en el setlist como multitrack listo para editar.
 
+
+## ⚡ Gratis, rápido y sin ocupar espacio: Google Colab
+
+[![Abrir en Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ByYiye29/separador_secuencias_xyiye/blob/main/colab/Separador_Colab.ipynb)
+
+Si tu ordenador no tiene espacio o no tiene tarjeta gráfica, abre el cuaderno de Colab: usa una **GPU gratuita de Google**, separa en **máxima calidad** en pocos minutos por canción y te da una dirección para usarlo desde el navegador o desde **LibreTracks**. En tu equipo no se instala nada. Los pasos están en [docs/COLAB.md](docs/COLAB.md).
+
 ## Qué pistas genera
 
 | Grupo | Pistas |

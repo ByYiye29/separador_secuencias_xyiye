@@ -34,6 +34,14 @@ API: `GET /api/v1/jobs/{id}/libretracks.ltpkg` (descarga) y `POST /api/v1/jobs/{
 
 ## 2. Botón "Separar en pistas" dentro de LibreTracks
 
+> **Ya está hecho** en la rama `xYiye` de LibreTracks: `Herramientas > Separar canción en pistas…`.
+> Sigue la opción C de abajo: sube la canción, muestra las etapas y el tiempo restante,
+> baja el `.ltpkg` con el comando Rust `separator_download_package` y lo importa con el
+> mismo flujo que "Importar canción". Acepta tal cual el enlace que imprime el cuaderno
+> de Colab (`https://….trycloudflare.com/?token=…`) y tiene un botón para abrir Colab.
+> Código: `apps/desktop/src/features/transport/separator/` y
+> `apps/desktop/src-tauri/src/commands/separator.rs`.
+
 ### Cómo encajan
 
 ```

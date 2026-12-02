@@ -39,6 +39,7 @@ El cuaderno clona este repositorio, instala las dependencias (PyTorch con CUDA y
 | `STEM_API_TOKEN` | aleatorio | Solo tú puedes usarlo |
 | `STEM_CORS_ORIGINS` | `*` | LibreTracks (y cualquier navegador) puede llamarlo; el token lo protege |
 | `STEM_OPEN_LIBRETRACKS` | `0` | En Colab no hay LibreTracks: "Enviar a LibreTracks" descarga el `.ltpkg` |
-| `STEM_CACHE_MODELS` | `1` | Los modelos se quedan en memoria: a partir de la segunda canción, más rápido |
+| `STEM_CACHE_MODELS` | `0` | Un modelo cada vez en la GPU: todos juntos no caben en los 15 GB de la T4 (cargar cada uno tarda segundos) |
+| `PYTORCH_CUDA_ALLOC_CONF` | `expandable_segments:True` | Menos memoria de vídeo desperdiciada por fragmentación |
 
 Después lo publica con un túnel gratuito que no necesita cuenta: primero Cloudflare (`cloudflared tunnel --url`), con reintentos si responde 429 (pasa a menudo por las IP compartidas de Colab); si no, localhost.run y, por último, Pinggy (sesiones de 60 min), los dos por SSH.

@@ -149,8 +149,13 @@ class RoformerModel:
         starts = list(range(0, total - C + 1, step))
         window = torch.hamming_window(C, periodic=False, device=self.device)
         S = len(self.instruments)
-        out = torch.zeros((S, 2, total), dtype=torch.float32, device=self.device)
-        cnt = torch.zeros((total,), dtype=torch.float32, device=self.device)
+        # En GPU el resultado se suma en la RAM del sistema: con muchas pistas y una
+        # canción larga ocuparía varios GB de la memoria de vídeo (en una T4 de
+        # 15 GB no cabe junto al modelo). Cada bloque se calcula en la GPU y se copia.
+        acc = torch.device("cpu") if self.device.type == "cuda" else self.device
+        window_acc = window.to(acc)
+        out = torch.zeros((S, 2, total), dtype=torch.float32, device=acc)
+        cnt = torch.zeros((total,), dtype=torch.float32, device=acc)
         xt = torch.from_numpy(x).to(self.device)
         from contextlib import nullcontext
         amp = torch.autocast("cuda", dtype=torch.float16) if self.half else nullcontext()
@@ -163,8 +168,9 @@ class RoformerModel:
             if y.dim() == 2:  # un solo stem
                 y = y.unsqueeze(0)
             L = min(C, y.shape[-1])
-            out[..., s:s + L] += y[..., :L] * window[:L]
-            cnt[s:s + L] += window[:L]
+            out[..., s:s + L] += (y[..., :L] * window[:L]).to(acc)
+            cnt[s:s + L] += window_acc[:L]
+            del y
         if on_progress:
             on_progress(1.0)
         out.div_(cnt.clamp(min=1e-8))

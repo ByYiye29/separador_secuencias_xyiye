@@ -252,7 +252,10 @@ def _total_ram_gb() -> float:
 
 # Mantener los modelos cargados entre etapas y canciones (ahorra ~1 min por canción).
 _cache = os.environ.get("STEM_CACHE_MODELS", "auto").lower()
-CACHE_MODELS = _cache in ("1", "true", "yes") or (_cache == "auto" and _total_ram_gb() >= 12)
+# En GPU no se guardan por defecto: todos juntos no caben en la memoria de vídeo
+# (una T4 de Colab tiene 15 GB) y volver a cargarlos solo cuesta unos segundos.
+CACHE_MODELS = _cache in ("1", "true", "yes") or (
+    _cache == "auto" and DEVICE_KIND != "cuda" and _total_ram_gb() >= 12)
 
 
 def precision_name() -> str:
@@ -475,6 +478,21 @@ def _get_mega(model_dir: Path, full: bool = False):
     return m
 
 
+def _is_oom(error: BaseException) -> bool:
+    """¿Se acabó la memoria de la GPU?"""
+    if DEVICE_KIND != "cuda":
+        return False
+    oom = getattr(torch.cuda, "OutOfMemoryError", None)
+    return (oom is not None and isinstance(error, oom)) or "out of memory" in str(error).lower()
+
+
+def _drop_models() -> None:
+    """Descarga todos los modelos guardados y libera la GPU."""
+    _SEPARATORS.clear()
+    _MEGA.clear()
+    _free_memory()
+
+
 def _free_memory() -> None:
     """Libera la memoria de un modelo descargado y la devuelve al sistema (Linux)."""
     gc.collect()
@@ -520,8 +538,19 @@ class Runner:
         except Exception:  # si cambia la estructura interna, seguimos sin progreso fino
             restore = lambda: None
         try:
-            with _autocast():
-                files = sep.separate(str(inp))
+            try:
+                with _autocast():
+                    files = sep.separate(str(inp))
+            except Exception as error:
+                if not _is_oom(error):
+                    raise
+                # Memoria de vídeo llena: se descarga todo y se repite una vez.
+                log.warning("GPU sin memoria en %s; se liberan los modelos y se reintenta.", model)
+                del sep
+                _drop_models()
+                sep = _get_separator(model, self.model_dir, out_dir)
+                with _autocast():
+                    files = sep.separate(str(inp))
         finally:
             restore()
         result: dict[str, Path] = {}
@@ -540,8 +569,19 @@ class Runner:
         """Ejecuta MVSep Mega 53 (solo las pistas pedidas) y devuelve {instrumento: (n, 2)}."""
         m = _get_mega(self.model_dir, full=full)
         mix = read(inp).T.copy()
-        with _autocast():
-            res = m.separate(mix, overlap=OVERLAP, chunk_seconds=MEGA_CHUNK, on_progress=self.on_progress, stems=stems)
+        try:
+            with _autocast():
+                res = m.separate(mix, overlap=OVERLAP, chunk_seconds=MEGA_CHUNK, on_progress=self.on_progress, stems=stems)
+        except Exception as error:
+            if not _is_oom(error):
+                raise
+            # Memoria de vídeo llena: se descarga todo y se repite con bloques más cortos.
+            log.warning("GPU sin memoria en Mega; se reintenta con bloques de 4 s.")
+            del m
+            _drop_models()
+            m = _get_mega(self.model_dir, full=full)
+            with _autocast():
+                res = m.separate(mix, overlap=OVERLAP, chunk_seconds=4.0, on_progress=self.on_progress, stems=stems)
         out = {k: v.T for k, v in res.items()}  # vistas, sin copiar
         del m
         if not CACHE_MODELS:

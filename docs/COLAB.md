@@ -1,4 +1,4 @@
-# Usarlo gratis en Google Colab (sin instalar nada)
+# Usarlo gratis en Google Colab o Kaggle (sin instalar nada)
 
 [![Abrir en Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/ByYiye29/separador_secuencias_xyiye/blob/main/colab/Separador_Colab.ipynb)
 
@@ -18,17 +18,26 @@ Google Colab presta una **GPU gratuita**. Con ella el separador trabaja en **má
 - **Límites del plan gratuito:** Colab desconecta tras un rato sin actividad (unos 90 minutos) y las sesiones duran como mucho unas 12 horas. Algunos días puede no haber GPU libre; inténtalo más tarde. Al desconectarse se pierden las canciones procesadas: descárgalas o envíalas a LibreTracks antes.
 - **Privacidad:** el token aleatorio impide que otra persona use tu separador aunque conozca la dirección.
 
-## Si Colab dice "No hay ningún backend con GPU disponible"
+## Si Colab dice "No hay ningún backend con GPU disponible": Kaggle
 
-Google reparte sus GPU gratis según la demanda y lo que hayas usado últimamente. Tienes tres opciones:
+Google reparte sus GPU gratis según la demanda. Si no hay, pulsa **Cancelar** y usa **Kaggle**, también gratis (≈30 h de GPU a la semana) y con el **mismo cuaderno**: detecta dónde se ejecuta y se adapta solo.
 
-1. **Cancelar y probar más tarde** (a veces basta con media hora; de noche suele haber más libres).
-2. **Kaggle, también gratis (≈30 h de GPU a la semana)**, con el mismo cuaderno:
-   1. Crea una cuenta en kaggle.com y verifica tu teléfono (*Settings → Phone verification*). Sin eso Kaggle no deja usar GPU ni internet.
-   2. Abre [este enlace](https://kaggle.com/kernels/welcome?src=https://github.com/ByYiye29/separador_secuencias_xyiye/blob/main/colab/Separador_Colab.ipynb).
-   3. En el panel derecho (*Session options*): **Accelerator → GPU T4 x2** e **Internet → On**.
-   4. **Run All**. Al final sale el mismo botón **"📋 Copiar enlace"**; pégalo en LibreTracks igual que con Colab.
-3. **Conectar sin GPU** en Colab: funciona, pero una canción en "Máxima calidad" puede tardar más de una hora. Si lo haces, elige "Rápido" en LibreTracks.
+1. **Solo la primera vez:** crea una cuenta en kaggle.com y verifica tu teléfono (foto de perfil → *Settings → Phone verification*). Sin eso Kaggle no deja usar GPU ni internet.
+2. Abre [el cuaderno en Kaggle](https://kaggle.com/kernels/welcome?src=https://github.com/ByYiye29/separador_secuencias_xyiye/blob/main/colab/Separador_Colab.ipynb).
+3. Menú **Settings**: **Accelerator → GPU T4 x2** (no P100) y **Turn on internet**.
+4. **Run → Run all**. Al final sale el mismo botón **"📋 Copiar enlace"**; pégalo en LibreTracks.
+5. Deja la pestaña abierta mientras separas y, al terminar, apaga la sesión (⏻) para no gastar horas.
+
+Si falta algo, el paso 1 del cuaderno lo dice y se detiene: sin internet, sin GPU o con una P100 que no funcione.
+
+Otras opciones: probar Colab más tarde, o **Conectar** sin GPU en Colab (funciona, pero una canción en "Máxima calidad" puede tardar más de una hora; elige "Rápido").
+
+## Volver a empezar
+
+Ejecuta siempre **todo** el cuaderno, nunca un paso suelto: el paso 2 descarga la última versión del separador y el 4 apaga el servidor anterior.
+
+- **Colab:** *Entorno de ejecución → Desconectar y eliminar entorno de ejecución*, y luego **Ctrl+F9**.
+- **Kaggle:** botón de apagar (⏻) y luego **Run → Run all**.
 
 ## Cómo funciona
 

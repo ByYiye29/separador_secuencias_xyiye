@@ -8,8 +8,8 @@ Google Colab presta una **GPU gratuita**. Con ella el separador trabaja en **má
 
 1. Abre el enlace de arriba con tu cuenta de Google.
 2. Pulsa **Ctrl+F9** (en Mac, **⌘+F9**), o **Entorno de ejecución → Ejecutar todas**. La GPU T4 ya viene elegida. La primera vez, si Colab avisa de que el cuaderno no es de Google, pulsa "Ejecutar de todos modos".
-3. En el **paso 5** pulsa **"Elegir archivos"** y elige la canción (o varias). Verás el porcentaje mientras se separa.
-4. Al terminar se descarga un **.ltpkg** (audio FLAC sin pérdida). En LibreTracks: **Archivo → Importar canción** y elígelo.
+3. En el **paso 5** acepta el permiso de **Google Drive**, pulsa **"Elegir archivos"** y elige la canción (o varias). Verás el porcentaje mientras se separa.
+4. Al terminar, el **.ltpkg** (audio FLAC sin pérdida) queda en **Google Drive → Mi unidad → Separador de secuencias**. Descárgalo y en LibreTracks usa **Archivo → Importar canción**. (Descargarlo directo desde Colab suele fallar con archivos de cientos de MB; si se corta, la canción ya separada se guarda al volver a pulsar ▶ en el paso 5, sin separarla otra vez.)
 5. Para otra canción, pulsa ▶ solo en el paso 5. Deja la pestaña abierta y a la vista mientras se separa.
 
 **Por qué así y no con un enlace:** las normas de Colab gratis restringen "conectarse a proxies remotos" y "usar una interfaz web en lugar del cuaderno", y Google cierra esas sesiones sin avisar. El enlace para que LibreTracks se conecte solo (paso 6) funciona en Kaggle o en Colab con unidades de pago.

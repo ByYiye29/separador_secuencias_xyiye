@@ -41,4 +41,4 @@ El cuaderno clona este repositorio, instala las dependencias (PyTorch con CUDA y
 | `STEM_OPEN_LIBRETRACKS` | `0` | En Colab no hay LibreTracks: "Enviar a LibreTracks" descarga el `.ltpkg` |
 | `STEM_CACHE_MODELS` | `1` | Los modelos se quedan en memoria: a partir de la segunda canción, más rápido |
 
-Después lo publica con un túnel gratuito de Cloudflare (`cloudflared tunnel --url`), que no necesita cuenta.
+Después lo publica con un túnel gratuito que no necesita cuenta: primero Cloudflare (`cloudflared tunnel --url`), con reintentos si responde 429 (pasa a menudo por las IP compartidas de Colab); si no, localhost.run y, por último, Pinggy (sesiones de 60 min), los dos por SSH.

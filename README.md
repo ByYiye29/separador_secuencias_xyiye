@@ -1,6 +1,6 @@
-# Stem Splitter
+# Separador de secuencias
 
-Una web app para subir una canción y separarla en pistas individuales en WAV, usando los mejores modelos abiertos de separación que existen (comunidad UVR / `audio-separator`).
+Web app y API para subir una canción y separarla en pistas individuales (WAV o FLAC), con los mejores modelos abiertos de separación que existen (comunidad UVR / `audio-separator` y MVSep Mega). Se integra con **LibreTracks**: con un botón, la canción separada entra en el setlist como multitrack listo para editar.
 
 ## Qué pistas genera
 
@@ -27,20 +27,51 @@ Son 20 pistas en modo **Máxima calidad** y 19 en modo **Rápido**, donde las vo
 **Rápido**: una sola pasada de MVSep Mega sobre la mezcla completa (voces, bajo, guitarra, piano, percusión e instrumentos), seguida de los pasos 5 y 6. En la mezcla de prueba separó la percusión y los efectos algo mejor que el modo máximo (6,9 dB frente a 6,6 dB, y el 55 % de los efectos frente al 42 %). Como contrapartida, las voces salen en una sola pista y el bajo, la guitarra y el piano tienen menos calidad que con los modelos especializados.
 
 ### Formato de salida
-- WAV **PCM 24 bits, 44.1 kHz, estéreo**: el formato estándar de estudio, compatible con cualquier reproductor y DAW. Si alguna pista supera 0 dBFS, se aplica la misma ganancia a todas para que no recorten, sin alterar su balance. Con `STEM_WAV_SUBTYPE=FLOAT` se obtiene WAV de 32 bits float, sin ningún ajuste de ganancia, pero algunos reproductores (por ejemplo, los de móvil) no lo abren y muestran 0:00.
+- WAV **PCM 24 bits, 44.1 kHz, estéreo**: el formato estándar de estudio, compatible con cualquier reproductor y DAW. Si alguna pista supera 0 dBFS, se aplica la misma ganancia a todas para que no recorten, sin alterar su balance. El formato se elige en cada separación: WAV 24 bits (por defecto), WAV 16 bits, FLAC 24 bits (sin pérdida, la mitad de tamaño) o WAV 32 bits float (sin ajuste de ganancia, pero algunos reproductores de móvil no lo abren y muestran 0:00). También se puede exportar a 44,1 o 48 kHz.
 - **Las pistas conservan su nivel original.** Por defecto, audio-separator normaliza cada pista por separado. La app lo desactiva, así que al cargar los WAV en tu DAW suenan con el balance de la canción. En la etapa voz/instrumental, la suma reconstruye la mezcla de forma exacta.
 - En la web, la reproducción usa previews MP3 192k para que cargue rápido (`STEM_PREVIEW_BITRATE`). Las descargas siempre son el WAV original.
 
-## Funciones de la web
-- Subida arrastrando el archivo (WAV, FLAC, MP3, M4A, OGG, AIFF…).
-- Progreso por etapas en tiempo real. Puedes cerrar la pestaña y volver con el enlace `/?job=…`.
-- **Mezclador multipista**:
-  - **▶ en cada pista** escucha solo esa pista. Al pulsarlo otra vez vuelve a sonar todo.
-  - **▶ general** reproduce todas las pistas juntas y sincronizadas. La barra espaciadora también funciona.
-  - **M** silencia una pista, **S** la pone en solo (se pueden combinar varias), y cada pista tiene su volumen. Hay además un volumen master.
-  - Forma de onda por pista. Al hacer clic en ella saltas a ese punto.
-- **⬇ WAV** descarga cada pista y **Descargar todas (ZIP)** las descarga juntas.
-- Las pistas casi vacías (por ejemplo, "Metales" en una canción sin metales) se agrupan plegadas al final, y su audio no se descarga hasta que las abres.
+## La interfaz
+
+Al abrir **http://localhost:8000** tienes cinco secciones:
+
+| Sección | Qué hace |
+|---|---|
+| **Nueva separación** | Subir la canción y elegir: preset, modo (máxima calidad / rápido), **qué pistas** quieres (por grupos), pistas combinadas, instrumentos extra, formato (WAV 24/16/32f, FLAC), 44,1 o 48 kHz, idioma y estilo de los nombres de archivo. Muestra las etapas que se van a ejecutar (si pides menos pistas, se saltan etapas y tarda menos) y te permite guardar tus opciones como predeterminadas. |
+| **Trabajos** | La cola y el historial, con su progreso, filtros, cancelar, borrar, ZIP y **⇪ LibreTracks**. |
+| **Resultado** | El mezclador multipista: ▶ por pista (escucharla sola), ▶ general (todas sincronizadas, también con la barra espaciadora), M/S, volumen por pista y master, forma de onda (clic para saltar), descarga por pista, ZIP, manifiesto y **⇪ Enviar a LibreTracks**. Las pistas casi vacías se pliegan al final y no se cargan hasta que las abres. |
+| **Ajustes** | Información del servidor (CPU/GPU, precisión, caché, límites), el token de la API y tus opciones predeterminadas. |
+| **Integración / API** | Endpoints, ejemplos con curl y TypeScript y tabla de opciones. La documentación interactiva está en `/docs`. |
+
+### Presets
+
+| Preset | Para qué |
+|---|---|
+| Recomendado | Todas las pistas, en WAV de 24 bits a 44,1 kHz |
+| LibreTracks | 48 kHz, nombres sin acentos ni prefijos (cada archivo se convierte en una pista con nombre limpio) |
+| Karaoke / ensayo | Solo voz principal, coros e instrumental. Mucho más rápido |
+| Secuencias en vivo | Voces, bajo, guitarra, teclados, metales, vientos, efectos, batería completa y percusión completa |
+| Todo | Todas las pistas, todas las combinadas y los instrumentos individuales extra |
+
+## Enviar a LibreTracks
+
+El botón **⇪ Enviar a LibreTracks** crea un **paquete de canción de LibreTracks (`.ltpkg`)** con el audio dentro:
+- una pista por stem, agrupadas en carpetas (Voces, Instrumentos, Batería, Percusión…), con sus colores;
+- el BPM estimado automáticamente;
+- las pistas que duplicarían sonido (combinadas y extras), silenciadas.
+
+Si el separador corre en el mismo ordenador que LibreTracks, el paquete se abre solo y **la canción entra en el setlist de la sesión abierta**, lista para editar en cualquier vista. Si está en otro equipo, se descarga el `.ltpkg` y basta con abrirlo con doble clic. LibreTracks necesita tener una sesión abierta.
+
+El formato se comprobó importando paquetes generados por el separador con el propio código de LibreTracks (`import_song_package` + `validate_song`). Los detalles y las opciones para integrarlo dentro de LibreTracks están en [docs/LIBRETRACKS.md](docs/LIBRETRACKS.md).
+
+## API para otras apps
+
+Todo lo que hace la interfaz está disponible por HTTP en `/api/v1` (referencia en [docs/API.md](docs/API.md), Swagger en `/docs`). Para TypeScript hay un cliente sin dependencias en [`clients/separator-client.ts`](clients/separator-client.ts):
+
+```ts
+const sep = new SeparatorClient("http://localhost:8000");
+const manifest = await sep.separate(file, { preset: "libretracks", onProgress: (j) => console.log(j.progress) });
+```
 
 ## Requisitos de memoria (medidos)
 
@@ -66,7 +97,7 @@ Con una canción de **4 minutos**, en las mismas condiciones que un equipo de 8 
 | Por cada canción de 4 min, mientras se procesa | ~4 GB temporales |
 | Por cada canción de 4 min, ya terminada | ~1,5 GB (pistas WAV 24 bits + previews) |
 
-**Recomendado: unos 15 GB libres.** El ZIP se genera al descargarlo y no se guarda. Para liberar espacio, usa el botón **🗑 Borrar del disco** en la página de resultados. Además, las canciones se borran solas a los 7 días (`STEM_KEEP_DAYS`). Con `STEM_WAV_SUBTYPE=FLOAT`, cada canción ocupa un 33 % más.
+**Recomendado: unos 15 GB libres.** El ZIP se genera al descargarlo y no se guarda. Para liberar espacio, usa el botón **🗑 Borrar del disco** en la página de resultados. Además, las canciones se borran solas a los 7 días (`STEM_KEEP_DAYS`). En FLAC, cada canción ocupa más o menos la mitad.
 
 ## Instalación
 
@@ -161,12 +192,14 @@ docker run -p 8000:8000 -v $PWD/models:/app/models -v $PWD/data:/app/data stem-s
 
 | Variable | Por defecto | Qué hace |
 |---|---|---|
-| `STEM_WAV_SUBTYPE` | `PCM_24` | `PCM_24` (24 bits, máxima compatibilidad) o `FLOAT` (32 bits float) |
 | `STEM_OVERLAP` | 4 con GPU, 2 en CPU | Solapamiento de ventanas de los modelos Roformer/MDX23C. Más alto = menos artefactos y más lento (con 4 tarda el doble que con 2) |
 | `STEM_MEGA_CHUNK` | nativo (12,8 s) con GPU, 5 s en CPU | Longitud de bloque del modelo Mega. En CPU, los bloques cortos son ~3 veces más rápidos y casi igual de buenos |
 | `STEM_BF16` | `auto` | En CPU usa bf16 si el procesador lo acelera (Intel con AVX512‑BF16/AMX). `0` lo desactiva y `1` lo fuerza |
 | `STEM_CACHE_MODELS` | `auto` (con ≥ 12 GB de RAM) | Mantiene los modelos cargados entre canciones. Usa unos 6 GB de RAM y ahorra la recarga |
 | `STEM_PREVIEW_BITRATE` | `192k` | Calidad del MP3 que se escucha en la web |
+| `STEM_API_TOKEN` | (vacío) | Si se define, la API exige `Authorization: Bearer <token>`. Úsalo si el separador es accesible desde la red |
+| `STEM_CORS_ORIGINS` | orígenes de Tauri y `localhost:1420` | Qué apps web/escritorio pueden llamar a la API. `*` = cualquiera |
+| `STEM_OPEN_LIBRETRACKS` | `1` | `0` desactiva que "Enviar a LibreTracks" abra el paquete en el equipo del servidor |
 | `STEM_MAX_UPLOAD_MB` | `300` | Tamaño máximo de subida |
 | `STEM_KEEP_DAYS` | `7` | Días que se guardan los resultados antes de borrarse |
 | `STEM_DATA_DIR`, `STEM_MODEL_DIR` | `./data`, `./models` | Carpetas de trabajos y modelos |

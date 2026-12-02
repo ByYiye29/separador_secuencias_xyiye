@@ -3,84 +3,236 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Stem Splitter</title>
+<title>Separador de secuencias</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <header class="top">
-  <div class="brand"><span class="logo">◉</span> Stem Splitter</div>
-  <a class="new-btn hidden" id="newBtn" href="/">+ Nueva canción</a>
+  <a class="brand" href="#/nuevo"><span class="logo">◉</span> Separador de secuencias</a>
+  <span class="server-pill" id="serverPill" title="Estado del servidor">conectando…</span>
 </header>
 
-<main>
-  <!-- 1. Subida -->
-  <section id="uploadView" class="card">
-    <h1>Separa tu canción en pistas</h1>
-    <p class="muted">Hasta 20 pistas: voz principal y coros; bajo, guitarra, piano, sintes, órgano, cuerdas, metales y vientos; la batería pieza a pieza (bombo, caja, toms, hi‑hat, ride, crash); pandereta, congas y otras percusiones; y una pista de efectos y ambiente. Todas se descargan en WAV.</p>
+<div class="layout">
+  <nav class="side" id="sideNav">
+    <a href="#/nuevo" data-nav="nuevo"><span class="ni">＋</span><span>Nueva separación</span></a>
+    <a href="#/trabajos" data-nav="trabajos"><span class="ni">☰</span><span>Trabajos</span><span class="badge-count hidden" id="activeCount"></span></a>
+    <a href="#/ajustes" data-nav="ajustes"><span class="ni">⚙</span><span>Ajustes</span></a>
+    <a href="#/api" data-nav="api"><span class="ni">⇄</span><span>Integración / API</span></a>
+  </nav>
 
-    <label id="drop" class="drop">
-      <input type="file" id="fileInput" accept="audio/*,.wav,.mp3,.flac,.m4a,.aac,.ogg,.aiff,.aif,.wma,.opus">
-      <div class="drop-icon">♫</div>
-      <div><strong>Arrastra tu canción aquí</strong> o haz clic para elegir</div>
-      <div class="muted small">WAV, FLAC, MP3, M4A, OGG, AIFF… (mejor calidad de entrada = mejor separación)</div>
-      <div id="fileName" class="file-name"></div>
-    </label>
+  <main>
+    <!-- ============================ NUEVA SEPARACIÓN ============================ -->
+    <section id="view-nuevo" class="view hidden">
+      <h1>Nueva separación</h1>
+      <p class="muted">Sube una canción, elige qué pistas quieres y cómo exportarlas.</p>
 
-    <div class="modes">
-      <label class="mode">
-        <input type="radio" name="mode" value="max" checked>
-        <div>
-          <strong>Máxima calidad</strong>
-          <span class="muted small">Modelos especializados para cada parte: voces (BS‑Roformer), voz principal y coros (Mel‑Roformer), bajo, guitarra y piano (BS‑Roformer‑SW), percusión e instrumentos (MVSep Mega 53) y piezas de batería (DrumSep). Separa voz principal y coros. Unas 3–4 veces más lento.</span>
+      <div class="card">
+        <h2><span class="step">1</span> Canción</h2>
+        <label id="drop" class="drop">
+          <input type="file" id="fileInput" accept="audio/*,.wav,.mp3,.flac,.m4a,.aac,.ogg,.aiff,.aif,.wma,.opus">
+          <div class="drop-icon">♫</div>
+          <div><strong>Arrastra tu canción aquí</strong> o haz clic para elegir</div>
+          <div class="muted small">WAV, FLAC, MP3, M4A, OGG, AIFF… (mejor calidad de entrada = mejor separación)</div>
+          <div id="fileName" class="file-name"></div>
+        </label>
+        <div class="field">
+          <label for="optTitle">Nombre de la canción <span class="muted small">(opcional; por defecto, el del archivo)</span></label>
+          <input type="text" id="optTitle" placeholder="p. ej. Grande es tu fidelidad">
         </div>
-      </label>
-      <label class="mode">
-        <input type="radio" name="mode" value="fast">
-        <div>
-          <strong>Rápido</strong>
-          <span class="muted small">Una sola pasada de MVSep Mega 53 más DrumSep. Las mismas pistas, pero con las voces juntas en una. La percusión y los efectos salen igual de bien, y el bajo, la guitarra y el piano algo peor.</span>
+      </div>
+
+      <div class="card">
+        <h2><span class="step">2</span> Preset</h2>
+        <div class="chips" id="presetChips"></div>
+        <p class="muted small" id="presetDesc"></p>
+      </div>
+
+      <div class="card">
+        <h2><span class="step">3</span> Modo</h2>
+        <div class="modes" id="modeCards"></div>
+      </div>
+
+      <div class="card">
+        <h2><span class="step">4</span> Pistas</h2>
+        <div class="row-actions">
+          <button class="ghost sm" data-sel="all">Todas</button>
+          <button class="ghost sm" data-sel="none">Ninguna</button>
         </div>
-      </label>
-    </div>
-
-    <button id="startBtn" class="primary" disabled>Separar pistas</button>
-    <div id="uploadErr" class="error hidden"></div>
-  </section>
-
-  <!-- 2. Progreso -->
-  <section id="progressView" class="card hidden">
-    <h2 id="progTitle">Procesando…</h2>
-    <p class="muted small" id="progSub"></p>
-    <div class="bar"><div class="bar-fill" id="progBar"></div></div>
-    <ol id="stageList" class="stages"></ol>
-    <div id="progErr" class="error hidden"></div>
-  </section>
-
-  <!-- 3. Resultado: mezclador -->
-  <section id="mixerView" class="hidden">
-    <div class="card transport">
-      <div class="song">
-        <div class="song-title" id="songTitle"></div>
-        <div class="muted small" id="songMeta"></div>
+        <div id="stemGroups"></div>
+        <h3>Pistas combinadas <span class="muted small">— suma exacta de varias pistas, útiles para secuencias en vivo</span></h3>
+        <div class="checks" id="combinedChecks"></div>
+        <h3>Instrumentos individuales</h3>
+        <label class="toggle">
+          <input type="checkbox" id="optExtras">
+          <span class="tg"></span>
+          <span>Añadir instrumentos individuales extra <span class="muted small">(violín, trompeta, guitarra acústica, saxo… se solapan con las principales; más lento)</span></span>
+        </label>
       </div>
-      <div class="controls">
-        <button id="playAllBtn" class="round primary" title="Reproducir todas juntas (barra espaciadora)">▶</button>
-        <button id="stopBtn" class="round" title="Detener y volver al inicio">■</button>
-        <div class="time"><span id="curTime">0:00</span> / <span id="durTime">0:00</span></div>
-      </div>
-      <input type="range" id="seek" class="seek" min="0" max="1000" value="0" step="1">
-      <div class="transport-actions">
-        <button id="unsoloBtn" class="ghost">Quitar solo / mute</button>
-        <label class="muted small master">Master <input type="range" id="masterVol" min="0" max="1" step="0.01" value="1"></label>
-        <button id="deleteBtn" class="ghost" title="Borra esta canción y sus pistas del disco">🗑 Borrar del disco</button>
-        <a id="zipBtn" class="btn primary" href="#">⬇ Descargar todas (ZIP)</a>
-      </div>
-      <div id="loadingNote" class="muted small"></div>
-    </div>
 
-    <div id="trackGroups"></div>
-  </section>
-</main>
+      <div class="card">
+        <h2><span class="step">5</span> Exportación</h2>
+        <div class="grid2">
+          <div class="field">
+            <label for="optFormat">Formato</label>
+            <select id="optFormat"></select>
+          </div>
+          <div class="field">
+            <label>Frecuencia de muestreo</label>
+            <div class="seg" id="optRate"></div>
+          </div>
+          <div class="field">
+            <label>Idioma de los nombres</label>
+            <div class="seg" id="optNames">
+              <button data-v="es">Español</button><button data-v="en">English</button>
+            </div>
+          </div>
+        </div>
+        <label class="toggle"><input type="checkbox" id="optAscii"><span class="tg"></span><span>Nombres sin acentos ni símbolos <span class="muted small">(necesario para LibreTracks)</span></span></label>
+        <label class="toggle"><input type="checkbox" id="optNumber"><span class="tg"></span><span>Numerar las pistas <span class="muted small">("03 Bajo")</span></span></label>
+        <label class="toggle"><input type="checkbox" id="optSong"><span class="tg"></span><span>Anteponer el nombre de la canción <span class="muted small">("Canción - 03 Bajo")</span></span></label>
+        <label class="toggle"><input type="checkbox" id="optSilent"><span class="tg"></span><span>Incluir las pistas casi vacías en el ZIP</span></label>
+        <div class="example"><span class="muted small">Así se llamarán los archivos:</span> <code id="nameExample"></code></div>
+      </div>
+
+      <div class="card summary">
+        <div>
+          <div class="muted small">Etapas que se ejecutarán</div>
+          <div id="planSummary" class="plan"></div>
+          <div class="muted small" id="trackSummary"></div>
+        </div>
+        <div class="summary-actions">
+          <button id="saveDefaultsBtn" class="ghost" title="Usar estas opciones cada vez que abras la app">Guardar como predeterminado</button>
+          <button id="startBtn" class="primary big" disabled>Separar pistas</button>
+        </div>
+        <div id="uploadBar" class="bar hidden"><div class="bar-fill" id="uploadFill"></div></div>
+        <div id="uploadErr" class="error hidden"></div>
+      </div>
+    </section>
+
+    <!-- ============================ TRABAJOS ============================ -->
+    <section id="view-trabajos" class="view hidden">
+      <div class="view-head">
+        <h1>Trabajos</h1>
+        <div class="seg" id="jobFilter">
+          <button data-v="">Todos</button><button data-v="active">En curso</button><button data-v="done">Terminados</button><button data-v="error">Con error</button>
+        </div>
+      </div>
+      <div id="jobList" class="job-list"></div>
+      <p id="jobEmpty" class="muted hidden">Todavía no hay trabajos. <a href="#/nuevo">Separa tu primera canción</a>.</p>
+    </section>
+
+    <!-- ============================ TRABAJO (progreso / resultado) ============================ -->
+    <section id="view-trabajo" class="view hidden">
+      <!-- Progreso -->
+      <div id="progressBox" class="card hidden">
+        <div class="view-head">
+          <h2 id="progTitle">Procesando…</h2>
+          <button id="cancelBtn" class="ghost danger">Cancelar</button>
+        </div>
+        <p class="muted small" id="progSub"></p>
+        <div class="bar"><div class="bar-fill" id="progBar"></div></div>
+        <ol id="stageList" class="stages"></ol>
+        <div id="progErr" class="error hidden"></div>
+        <div id="progErrActions" class="hidden row-actions"><a class="btn" href="#/nuevo">Probar otra vez</a><button id="deleteFailedBtn" class="ghost danger">Borrar</button></div>
+      </div>
+
+      <!-- Resultado -->
+      <div id="mixerBox" class="hidden">
+        <div class="card transport">
+          <div class="song">
+            <div class="song-title" id="songTitle"></div>
+            <div class="muted small" id="songMeta"></div>
+          </div>
+          <div class="controls">
+            <button id="playAllBtn" class="round primary" title="Reproducir todas juntas (barra espaciadora)">▶</button>
+            <button id="stopBtn" class="round" title="Detener y volver al inicio">■</button>
+            <div class="time"><span id="curTime">0:00</span> / <span id="durTime">0:00</span></div>
+          </div>
+          <input type="range" id="seek" class="seek" min="0" max="1000" value="0" step="1">
+          <div class="transport-actions">
+            <button id="unsoloBtn" class="ghost">Quitar solo / mute</button>
+            <label class="muted small master">Master <input type="range" id="masterVol" min="0" max="1" step="0.01" value="1"></label>
+            <button id="deleteBtn" class="ghost" title="Borra esta canción y sus pistas del disco">🗑 Borrar</button>
+            <a id="manifestBtn" class="btn ghost" target="_blank" title="Lista de pistas en JSON para importar en otra app">Manifiesto</a>
+            <a id="zipBtn" class="btn" href="#">⬇ Descargar todas (ZIP)</a>
+            <button id="ltBtn" class="primary lt-btn" title="Añade la canción al setlist de la sesión abierta en LibreTracks, con una pista por instrumento">⇪ Enviar a LibreTracks</button>
+          </div>
+          <div id="loadingNote" class="muted small"></div>
+        </div>
+        <div id="trackGroups"></div>
+      </div>
+    </section>
+
+    <!-- ============================ AJUSTES ============================ -->
+    <section id="view-ajustes" class="view hidden">
+      <h1>Ajustes</h1>
+      <div class="card">
+        <h2>Servidor</h2>
+        <dl class="kv" id="serverInfo"></dl>
+      </div>
+      <div class="card">
+        <h2>Acceso</h2>
+        <p class="muted small">Solo hace falta si el servidor se arrancó con <code>STEM_API_TOKEN</code>.</p>
+        <div class="field">
+          <label for="tokenInput">Token de la API</label>
+          <div class="inline">
+            <input type="password" id="tokenInput" placeholder="(vacío)">
+            <button id="saveTokenBtn">Guardar</button>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Opciones predeterminadas</h2>
+        <p class="muted small">Las opciones de "Nueva separación" se guardan en este navegador con el botón "Guardar como predeterminado".</p>
+        <pre class="code" id="defaultsView"></pre>
+        <button id="resetDefaultsBtn" class="ghost">Restablecer valores de fábrica</button>
+      </div>
+      <div class="card">
+        <h2>Variables de entorno del servidor</h2>
+        <p class="muted small">Se configuran al arrancar (ver README): <code>STEM_MODEL_DIR</code>, <code>STEM_DATA_DIR</code>, <code>STEM_KEEP_DAYS</code>, <code>STEM_MAX_UPLOAD_MB</code>, <code>STEM_OVERLAP</code>, <code>STEM_MEGA_CHUNK</code>, <code>STEM_BF16</code>, <code>STEM_CACHE_MODELS</code>, <code>STEM_PREVIEW_BITRATE</code>, <code>STEM_API_TOKEN</code>, <code>STEM_CORS_ORIGINS</code>, <code>STEM_OPEN_LIBRETRACKS</code>.</p>
+      </div>
+    </section>
+
+    <!-- ============================ INTEGRACIÓN / API ============================ -->
+    <section id="view-api" class="view hidden">
+      <h1>Integración / API</h1>
+      <p class="muted">Todo lo que hace esta interfaz está disponible por HTTP para que otra app (por ejemplo, LibreTracks) envíe canciones y reciba las pistas.</p>
+      <div class="card">
+        <h2>Base</h2>
+        <p><code id="apiBase"></code> · <a href="/docs" target="_blank">Documentación interactiva (Swagger)</a> · <a href="/openapi.json" target="_blank">openapi.json</a></p>
+        <table class="endpoints">
+          <thead><tr><th>Método</th><th>Ruta</th><th>Qué hace</th></tr></thead>
+          <tbody>
+            <tr><td>GET</td><td>/api/v1/info</td><td>Versión, dispositivo, catálogo de pistas, presets, formatos y valores por defecto</td></tr>
+            <tr><td>POST</td><td>/api/v1/jobs</td><td>Sube una canción (<code>file</code>) con <code>preset</code> y/o <code>options</code> (JSON)</td></tr>
+            <tr><td>GET</td><td>/api/v1/jobs</td><td>Lista de trabajos (<code>?status=done</code>)</td></tr>
+            <tr><td>GET</td><td>/api/v1/jobs/{id}</td><td>Estado, etapas, progreso (0–1) y pistas con sus URLs</td></tr>
+            <tr><td>POST</td><td>/api/v1/jobs/{id}/cancel</td><td>Cancela un trabajo en cola o en proceso</td></tr>
+            <tr><td>DELETE</td><td>/api/v1/jobs/{id}</td><td>Borra el trabajo y sus archivos</td></tr>
+            <tr><td>GET</td><td>/api/v1/jobs/{id}/manifest</td><td>Lista de pistas (nombre, archivo, URL, color, grupo) para importar</td></tr>
+            <tr><td>GET</td><td>/api/v1/jobs/{id}/stems/{clave}.wav</td><td>Descarga una pista (<code>.flac</code> si se pidió FLAC; <code>.mp3</code> preview; <code>.json</code> forma de onda)</td></tr>
+            <tr><td>GET</td><td>/api/v1/jobs/{id}/zip</td><td>Todas las pistas en un ZIP</td></tr>
+            <tr><td>GET</td><td>/api/v1/jobs/{id}/libretracks.ltpkg</td><td>Paquete de LibreTracks: abrirlo añade la canción al setlist de la sesión abierta</td></tr>
+            <tr><td>POST</td><td>/api/v1/jobs/{id}/libretracks/open</td><td>"Enviar a LibreTracks": crea el paquete y lo abre con LibreTracks en este equipo</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Ejemplo con curl</h2>
+        <pre class="code" id="curlExample"></pre>
+      </div>
+      <div class="card">
+        <h2>Ejemplo en TypeScript (LibreTracks)</h2>
+        <p class="muted small">El cliente completo está en <code>clients/separator-client.ts</code> del repositorio; la guía, en <code>docs/LIBRETRACKS.md</code>.</p>
+        <pre class="code" id="tsExample"></pre>
+      </div>
+      <div class="card">
+        <h2>Opciones (<code>options</code>)</h2>
+        <table class="endpoints" id="optionsTable"><thead><tr><th>Campo</th><th>Valores</th><th>Por defecto</th><th>Descripción</th></tr></thead><tbody></tbody></table>
+      </div>
+    </section>
+  </main>
+</div>
 
 <template id="trackTpl">
   <div class="track">
@@ -98,7 +250,7 @@
       <button class="sq mute" title="Silenciar (M)">M</button>
       <button class="sq solo" title="Solo (S)">S</button>
       <input type="range" class="vol" min="0" max="1.5" step="0.01" value="1" title="Volumen">
-      <a class="btn sq dl" title="Descargar WAV" download>⬇ WAV</a>
+      <a class="btn sq dl" title="Descargar" download>⬇</a>
     </div>
   </div>
 </template>

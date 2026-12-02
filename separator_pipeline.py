@@ -83,7 +83,7 @@ STEMS = {
     "ride":           ("Ride", "drums", "#8ce99a"),
     "crash":          ("Crash", "drums", "#74c0fc"),
     "tambourine":     ("Pandereta", "percussion", "#ffa8a8"),
-    "congas":         ("Congas / bongós", "percussion", "#e8590c"),
+    "congas":         ("Congas y bongós", "percussion", "#e8590c"),
     "perc_other":     ("Otras percusiones", "percussion", "#f783ac"),
     "fx":             ("Efectos y ambiente", "fx", "#adb5bd"),
 }
@@ -114,6 +114,58 @@ MEGA_DIRECT = {
 # Pistas de Mega que se calculan en cada modo (las demás se omiten: mucho más rápido)
 MEGA_STEMS_MAX = sorted(set(MEGA_DIRECT.values()) | {"percussion"})
 MEGA_STEMS_FAST = sorted(set(MEGA_STEMS_MAX) | {"vocal", "bass", "guitar", "piano"})
+
+# Nombres en inglés (para exportar con nombres que reconocen DAWs y plantillas)
+LABELS_EN = {
+    "vocals": "Vocals", "lead_vocals": "Lead Vocal", "backing_vocals": "Backing Vocals",
+    "bass": "Bass", "guitar": "Guitar", "piano": "Piano", "synth": "Synth", "organ": "Organ",
+    "strings": "Strings", "brass": "Brass", "woodwind": "Woodwinds", "other": "Other",
+    "kick": "Kick", "snare": "Snare", "toms": "Toms", "hihat": "Hi-Hat", "ride": "Ride", "crash": "Crash",
+    "tambourine": "Tambourine", "congas": "Congas & Bongos", "perc_other": "Other Percussion",
+    "fx": "FX & Ambience",
+}
+
+# Qué pistas ofrece cada modo (en rápido las voces salen juntas)
+MODE_STEMS = {
+    "max": [k for k in STEMS if k not in ("vocals", "other")],
+    "fast": [k for k in STEMS if k not in ("lead_vocals", "backing_vocals", "other")],
+}
+
+# Pistas combinadas (suma exacta de otras pistas): clave -> (es, en, grupo, color, componentes)
+COMBINED = {
+    "vocals_all": ("Voces (todas)", "Vocals (all)", "combined", "#ff6b9a",
+                   ["vocals", "lead_vocals", "backing_vocals"]),
+    "drums_all": ("Batería completa", "Drums (full kit)", "combined", "#ff8787", ["kick", "snare", "toms", "hihat", "ride", "crash"]),
+    "percussion_all": ("Percusión completa", "Percussion (all)", "combined", "#ffa8a8",
+                       ["tambourine", "congas", "perc_other"]),
+    "instrumental": ("Instrumental (sin voces)", "Instrumental", "combined", "#4dabf7", ["_instrumental"]),
+}
+
+# Instrumentos individuales extra de Mega (se solapan con las pistas principales)
+EXTRAS = {
+    "accordion": ("Acordeón", "Accordion"), "acoustic-guitar": ("Guitarra acústica", "Acoustic Guitar"),
+    "banjo": ("Banjo", "Banjo"), "bassoon": ("Fagot", "Bassoon"), "bells": ("Campanas", "Bells"),
+    "cello": ("Chelo", "Cello"), "clarinet": ("Clarinete", "Clarinet"),
+    "digital-piano": ("Piano digital", "Digital Piano"), "dobro": ("Dobro", "Dobro"),
+    "double-bass": ("Contrabajo", "Double Bass"), "electric-guitar": ("Guitarra eléctrica", "Electric Guitar"),
+    "flute": ("Flauta", "Flute"), "french-horn": ("Trompa", "French Horn"),
+    "glockenspiel": ("Glockenspiel", "Glockenspiel"), "harmonica": ("Armónica", "Harmonica"),
+    "harp": ("Arpa", "Harp"), "harpsichord": ("Clavecín", "Harpsichord"), "keys": ("Teclados (todos)", "Keys (all)"),
+    "mandolin": ("Mandolina", "Mandolin"), "marimba": ("Marimba", "Marimba"), "oboe": ("Oboe", "Oboe"),
+    "saxophone": ("Saxofón", "Saxophone"), "sitar": ("Sitar", "Sitar"),
+    "strings": ("Cuerdas (todas, incluye guitarras)", "Strings (all, incl. guitars)"),
+    "timpani": ("Timbales", "Timpani"), "triangle": ("Triángulo", "Triangle"), "trombone": ("Trombón", "Trombone"),
+    "trumpet": ("Trompeta", "Trumpet"), "tuba": ("Tuba", "Tuba"), "ukulele": ("Ukelele", "Ukulele"),
+    "viola": ("Viola", "Viola"), "violin": ("Violín", "Violin"), "wind": ("Vientos (todos)", "Winds (all)"),
+    "wind-chimes": ("Carillón de viento", "Wind Chimes"),
+}
+
+
+def extra_key(mega_name: str) -> str:
+    return "x_" + mega_name.replace("-", "_")
+
+
+EXTRA_BY_KEY = {extra_key(k): k for k in EXTRAS}
 
 # Normalización de los nombres que devuelven los modelos -> clave interna
 ALIASES = {
@@ -221,23 +273,44 @@ class Stage:
     label: str
 
 
-def stages_for(mode: str) -> list[Stage]:
-    mega = Stage("mega", "Separando percusión, pandereta, congas, sintes, cuerdas, metales y vientos (MVSep Mega 53)")
-    drumsep = Stage("drumsep", "Dividiendo la batería: bombo, caja, toms, hi-hat, ride, crash (DrumSep)")
-    finish = Stage("finish", "Calculando efectos y ambiente, generando WAV y formas de onda")
+@dataclass
+class Plan:
+    """Qué etapas hacen falta según las pistas pedidas."""
+    split_vocals: bool = True   # separar voz principal y coros (solo modo máximo)
+    full: bool = True           # instrumentos, percusión, batería y efectos
+    extras: bool = False        # instrumentos individuales extra (Mega 53 completo)
+
+
+VOCAL_KEYS = {"vocals", "lead_vocals", "backing_vocals"}
+
+
+def make_plan(mode: str, stems: set[str], combined: set[str], extras: bool) -> Plan:
+    split = mode == "max" and bool({"lead_vocals", "backing_vocals"} & stems)
+    full = bool(stems - VOCAL_KEYS) or bool(combined - {"vocals_all", "instrumental"})
+    return Plan(split_vocals=split, full=full, extras=extras)
+
+
+def stages_for(mode: str, plan: Plan | None = None) -> list[Stage]:
+    plan = plan or Plan()
+    st = [Stage("prep", "Preparando audio")]
     if mode == "fast":
-        return [
-            Stage("prep", "Preparando audio"),
-            Stage("mega", "Separando voces, bajo, guitarra, piano, percusión, sintes, cuerdas, metales y vientos (MVSep Mega 53)"),
-            drumsep, finish,
-        ]
-    return [
-        Stage("prep", "Preparando audio"),
-        Stage("vocals", "Extrayendo voces (BS‑Roformer)"),
-        Stage("karaoke", "Separando voz principal y coros (Mel‑Roformer)"),
-        Stage("sw6", "Separando bajo, guitarra y piano (BS‑Roformer‑SW)"),
-        mega, drumsep, finish,
-    ]
+        if plan.full:
+            st.append(Stage("mega", "Separando voces, bajo, guitarra, piano, percusión, sintes, cuerdas, metales y vientos (MVSep Mega 53)"))
+        else:
+            st.append(Stage("mega", "Separando voces (MVSep Mega 53)"))
+    else:
+        st.append(Stage("vocals", "Extrayendo voces (BS‑Roformer)"))
+        if plan.split_vocals:
+            st.append(Stage("karaoke", "Separando voz principal y coros (Mel‑Roformer)"))
+        if plan.full:
+            st.append(Stage("sw6", "Separando bajo, guitarra y piano (BS‑Roformer‑SW)"))
+            st.append(Stage("mega", "Separando percusión, pandereta, congas, sintes, cuerdas, metales y vientos (MVSep Mega 53)"))
+    if plan.full:
+        st.append(Stage("drumsep", "Dividiendo la batería: bombo, caja, toms, hi-hat, ride, crash (DrumSep)"))
+    if plan.extras:
+        st.append(Stage("extras", "Instrumentos individuales extra (MVSep Mega 53 completo)"))
+    st.append(Stage("finish", "Exportando pistas, previsualizaciones y formas de onda"))
+    return st
 
 
 # ---------------------------------------------------------------------------
@@ -386,16 +459,19 @@ def _get_separator(model: str, model_dir: Path, out_dir: Path):
     return sep
 
 
-def _get_mega(model_dir: Path):
+def _get_mega(model_dir: Path, full: bool = False):
+    """Mega podado (las pistas que usa el pipeline) o completo (para los extras)."""
     from roformer_infer import RoformerModel
 
-    m = _MEGA.get("mega")
+    key = "full" if full else "mega"
+    m = _MEGA.get(key)
     if m is None:
         cfg, ckpt = ensure_mega(model_dir)
-        # Solo se conservan las pistas de Mega que usa el pipeline (de 53): menos memoria
-        m = RoformerModel(cfg, ckpt, keep=sorted(set(MEGA_STEMS_MAX) | set(MEGA_STEMS_FAST)))
+        # Podado: solo se conservan las pistas que usa el pipeline (de 53) -> menos memoria
+        keep = None if full else sorted(set(MEGA_STEMS_MAX) | set(MEGA_STEMS_FAST))
+        m = RoformerModel(cfg, ckpt, keep=keep)
         if CACHE_MODELS:
-            _MEGA["mega"] = m
+            _MEGA[key] = m
     return m
 
 
@@ -460,9 +536,9 @@ class Runner:
         log.info("%s -> %s", model, sorted(result))
         return result
 
-    def run_mega(self, inp: Path, stems: list[str]) -> dict[str, np.ndarray]:
+    def run_mega(self, inp: Path, stems: list[str], full: bool = False) -> dict[str, np.ndarray]:
         """Ejecuta MVSep Mega 53 (solo las pistas pedidas) y devuelve {instrumento: (n, 2)}."""
-        m = _get_mega(self.model_dir)
+        m = _get_mega(self.model_dir, full=full)
         mix = read(inp).T.copy()
         with _autocast():
             res = m.separate(mix, overlap=OVERLAP, chunk_seconds=MEGA_CHUNK, on_progress=self.on_progress, stems=stems)
@@ -484,16 +560,22 @@ def run_pipeline(
     model_dir: Path,
     on_stage: Callable[[str, str], None],
     on_progress: Callable[[str, float], None] | None = None,
+    plan: Plan | None = None,
 ) -> dict[str, Path]:
     """Ejecuta el pipeline. `on_stage(key, status)` informa de cada etapa y
-    `on_progress(key, fracción)` del avance dentro de la etapa.
+    `on_progress(key, fracción)` del avance dentro de la etapa (ambos pueden
+    lanzar una excepción para cancelar el trabajo).
 
-    Devuelve {clave_pista: ruta_wav} con las pistas finales.
+    Devuelve {clave_pista: ruta_wav}: las pistas finales, "_instrumental"
+    (mezcla − voces, exacto) y, si se pidieron, los extras "x_*".
     """
+    plan = plan or Plan()
     current = {"key": None}
     r = Runner(model_dir, work_dir, lambda f: on_progress and current["key"] and on_progress(current["key"], f))
     final: dict[str, Path] = {}
     n = len(read(input_wav))
+    mdir = work_dir / "mega"
+    mdir.mkdir(exist_ok=True)
 
     def stage(key: str):
         class _Ctx:
@@ -508,78 +590,95 @@ def run_pipeline(
         return _Ctx()
 
     # 1-3. Voces + instrumentos principales ---------------------------------
+    mg = None
     if mode == "fast":
         # Una sola pasada de Mega sobre la mezcla completa. HTDemucs metía efectos y
         # congas en la voz (42%); Mega los clasifica mucho mejor con un coste similar.
         with stage("mega"):
-            mg = r.run_mega(input_wav, MEGA_STEMS_FAST)
-            mdir = work_dir / "mega"
-            mdir.mkdir(exist_ok=True)
+            mg = r.run_mega(input_wav, MEGA_STEMS_FAST if plan.full else ["vocal"])
             final["vocals"] = write(mdir / "vocals.wav", _fit(mg["vocal"], n))
-            for k in ("bass", "guitar", "piano"):
-                final[k] = write(mdir / f"{k}.wav", _fit(mg[k], n))
             instrumental = write(work_dir / "instrumental.wav", read(input_wav) - read(final["vocals"]))
+            if plan.full:
+                for k in ("bass", "guitar", "piano"):
+                    final[k] = write(mdir / f"{k}.wav", _fit(mg[k], n))
     else:
         with stage("vocals"):
             s = r.run_model(M_VOCALS, input_wav, "vocals")
             vocals, instrumental = s["vocals"], s["instrumental"]
-        with stage("karaoke"):
-            v = read(vocals)
-            if float(np.sqrt(np.mean(v ** 2))) < 10 ** (-55 / 20):
-                # Canción instrumental: no hace falta separar voz principal y coros
-                final["lead_vocals"] = vocals
-                final["backing_vocals"] = write(work_dir / "backing_empty.wav", np.zeros_like(v))
-            else:
-                s = r.run_model(M_KARAOKE, vocals, "karaoke")
-                # El modelo karaoke llama "Vocals" a la voz principal e "Instrumental" a los coros
-                final["lead_vocals"] = s["vocals"]
-                final["backing_vocals"] = s["instrumental"]
-            del v
-        with stage("sw6"):
-            s = r.run_model(M_SW6, instrumental, "sw6")
-            for k in ("bass", "guitar", "piano"):
-                final[k] = s[k]
+        if plan.split_vocals:
+            with stage("karaoke"):
+                v = read(vocals)
+                if float(np.sqrt(np.mean(v ** 2))) < 10 ** (-55 / 20):
+                    # Canción instrumental: no hace falta separar voz principal y coros
+                    final["lead_vocals"] = vocals
+                    final["backing_vocals"] = write(work_dir / "backing_empty.wav", np.zeros_like(v))
+                else:
+                    s = r.run_model(M_KARAOKE, vocals, "karaoke")
+                    # El modelo karaoke llama "Vocals" a la voz principal e "Instrumental" a los coros
+                    final["lead_vocals"] = s["vocals"]
+                    final["backing_vocals"] = s["instrumental"]
+                del v
+        else:
+            final["vocals"] = vocals
+        if plan.full:
+            with stage("sw6"):
+                s = r.run_model(M_SW6, instrumental, "sw6")
+                for k in ("bass", "guitar", "piano"):
+                    final[k] = s[k]
+    final["_instrumental"] = instrumental
 
-    # 4. Percusión y desglose de "otros" con MVSep Mega 53 -------------------
-    with stage("mega") if mode != "fast" else nullcontext():
-        if mode != "fast":
-            mg = r.run_mega(instrumental, MEGA_STEMS_MAX)
-            mdir = work_dir / "mega"
-            mdir.mkdir(exist_ok=True)
-        for key, name in MEGA_DIRECT.items():
-            final[key] = write(mdir / f"{key}.wav", _fit(mg[name], n))
-        # "percussion" en Mega es jerárquica: incluye pandereta y congas
-        perc_total = _fit(mg["percussion"], n)
-        final["perc_other"] = write(mdir / "perc_other.wav", perc_total - _fit(mg["tambourine"], n) - _fit(mg["congas"], n))
-        del mg
-        # DrumSep recibe TODO lo que no es voz ni instrumento/percusión reconocidos
-        # (instrumental − bajo − guitarra − piano − pistas de Mega). Así no se pierde
-        # la batería aunque Mega no la reconozca (pasó en una canción real: bombo y
-        # caja acababan en "Efectos"). Lo que DrumSep no reconoce como batería queda
-        # en "Efectos y ambiente".
-        rest = read(instrumental if mode != "fast" else work_dir / "instrumental.wav")
-        rest = _fit(rest, n)
+    if plan.full:
+        # 4. Percusión y desglose de "otros" con MVSep Mega 53 ---------------
+        with stage("mega") if mode != "fast" else nullcontext():
+            if mode != "fast":
+                mg = r.run_mega(instrumental, MEGA_STEMS_MAX)
+            for key, name in MEGA_DIRECT.items():
+                final[key] = write(mdir / f"{key}.wav", _fit(mg[name], n))
+            # "percussion" en Mega es jerárquica: incluye pandereta y congas
+            perc_total = _fit(mg["percussion"], n)
+            final["perc_other"] = write(mdir / "perc_other.wav",
+                                        perc_total - _fit(mg["tambourine"], n) - _fit(mg["congas"], n))
+            mg = None
+            # DrumSep recibe TODO lo que no es voz ni instrumento/percusión reconocidos
+            # (instrumental − bajo − guitarra − piano − pistas de Mega). Así no se pierde
+            # la batería aunque Mega no la reconozca (pasó en una canción real: bombo y
+            # caja acababan en "Efectos"). Lo que DrumSep no reconoce como batería queda
+            # en "Efectos y ambiente".
+            rest = _fit(read(instrumental), n)
+            for k, p in final.items():
+                if k not in VOCAL_KEYS and k != "_instrumental":
+                    rest = rest - _fit(read(p), n)
+            kit_in = write(work_dir / "kit_in.wav", rest)
+            del rest
+
+        # 5. Piezas de la batería --------------------------------------------
+        with stage("drumsep"):
+            s = r.run_model(M_DRUMSEP, kit_in, "drumsep")
+            for k in KIT:
+                if k in s:
+                    final[k] = s[k]
+            if "cymbals" in s and "ride" not in s:
+                final["crash"] = s["cymbals"]
+
+        # 6. Efectos y ambiente = lo que ninguna pista explica ----------------
+        inst = read(instrumental)
+        acc = np.zeros_like(inst)
         for k, p in final.items():
-            if k not in ("vocals", "lead_vocals", "backing_vocals"):
-                rest = rest - _fit(read(p), n)
-        kit_in = write(work_dir / "kit_in.wav", rest)
-        del rest
+            if k in VOCAL_KEYS or k == "_instrumental":
+                continue
+            acc += _fit(read(p), len(inst))
+        final["fx"] = write(work_dir / "fx.wav", inst - acc)
+        del inst, acc
+    mg = None
 
-    # 5. Piezas de la batería ------------------------------------------------
-    with stage("drumsep"):
-        s = r.run_model(M_DRUMSEP, kit_in, "drumsep")
-        for k in KIT:
-            if k in s:
-                final[k] = s[k]
-        if "cymbals" in s and "ride" not in s:
-            final["crash"] = s["cymbals"]
-
-    # 6. Efectos y ambiente = lo que ninguna pista explica --------------------
-    inst = read(instrumental) if mode != "fast" else read(work_dir / "instrumental.wav")
-    acc = np.zeros_like(inst)
-    for k, p in final.items():
-        if k in ("vocals", "lead_vocals", "backing_vocals"):
-            continue
-        acc += _fit(read(p), len(inst))
-    final["fx"] = write(work_dir / "fx.wav", inst - acc)
+    # 7. Instrumentos individuales extra (opcional) --------------------------
+    if plan.extras:
+        with stage("extras"):
+            xdir = work_dir / "extras"
+            xdir.mkdir(exist_ok=True)
+            res = r.run_mega(instrumental, list(EXTRAS), full=True)
+            for name in EXTRAS:
+                key = extra_key(name)
+                final[key] = write(xdir / f"{key}.wav", _fit(res[name], n))
+            del res
     return final

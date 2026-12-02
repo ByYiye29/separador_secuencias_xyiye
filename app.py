@@ -1,6 +1,10 @@
-"""Stem Splitter: servidor web.
+"""Separador de secuencias: servidor web + API.
 
 Arranque:  uvicorn app:app --host 0.0.0.0 --port 8000
+
+- Interfaz web:            http://localhost:8000/
+- API v1 (para otras apps): http://localhost:8000/api/v1/...
+- Documentación interactiva: http://localhost:8000/docs
 """
 from __future__ import annotations
 
@@ -14,32 +18,41 @@ import subprocess
 import threading
 import time
 import traceback
+import unicodedata
 import uuid
 import zipfile
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import soundfile as sf
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, ValidationError
 from starlette.background import BackgroundTask
 
 import separator_pipeline as sp
 
+VERSION = "2.0.0"
 BASE = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("STEM_DATA_DIR", BASE / "data"))
 JOBS = DATA / "jobs"
 MODELS = Path(os.environ.get("STEM_MODEL_DIR", BASE / "models"))
 MAX_UPLOAD_MB = int(os.environ.get("STEM_MAX_UPLOAD_MB", "300"))
 KEEP_DAYS = float(os.environ.get("STEM_KEEP_DAYS", "7"))
-# PCM_24 (por defecto) = WAV 24 bits, compatible con cualquier reproductor y DAW.
-# FLOAT = WAV 32 bits coma flotante (algunos reproductores, p. ej. de móvil, no lo abren).
-WAV_SUBTYPE = os.environ.get("STEM_WAV_SUBTYPE", "PCM_24")
-# Calidad de las previsualizaciones MP3 que se escuchan en la web (las descargas siempre son WAV)
+# Calidad de las previsualizaciones MP3 que se escuchan en la web (las descargas usan el formato elegido)
 PREVIEW_BITRATE = os.environ.get("STEM_PREVIEW_BITRATE", "192k")
+# Token opcional: si se define, toda la API lo exige (cabecera "Authorization: Bearer <token>" o ?token=)
+API_TOKEN = os.environ.get("STEM_API_TOKEN", "").strip()
+# Orígenes que pueden llamar a la API desde otra app web/escritorio (CORS). "*" = cualquiera.
+_DEFAULT_ORIGINS = "tauri://localhost,http://tauri.localhost,https://tauri.localhost,http://localhost:1420,http://127.0.0.1:1420"
+CORS_ORIGINS = [o.strip() for o in os.environ.get("STEM_CORS_ORIGINS", _DEFAULT_ORIGINS).split(",") if o.strip()]
 
 DEVICE = sp.device_name()
+# Permitir que "Enviar a LibreTracks" abra el paquete en este equipo (solo para peticiones locales)
+OPEN_ENABLED = os.environ.get("STEM_OPEN_LIBRETRACKS", "1") not in ("0", "false", "no")
 
 for d in (JOBS, MODELS):
     d.mkdir(parents=True, exist_ok=True)
@@ -47,8 +60,101 @@ for d in (JOBS, MODELS):
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("app")
 
-app = FastAPI(title="Stem Splitter")
+TAGS = [
+    {"name": "Información", "description": "Capacidades del servidor y catálogo de pistas y opciones."},
+    {"name": "Trabajos", "description": "Crear, consultar, cancelar y borrar separaciones."},
+    {"name": "Descargas", "description": "Pistas individuales, ZIP y manifiesto para importar en otra app."},
+]
+app = FastAPI(
+    title="Separador de secuencias",
+    version=VERSION,
+    description="Separa una canción en pistas (voces, instrumentos, batería pieza a pieza, percusión y efectos). "
+                "Pensado para integrarse con DAWs y reproductores multipista como LibreTracks.",
+    openapi_tags=TAGS,
+)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ORIGINS,
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
+    expose_headers=["Content-Disposition"],
+)
 app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
+
+
+# ---------------------------------------------------------------------------
+# Opciones de un trabajo
+# ---------------------------------------------------------------------------
+FORMATS = {
+    "wav24": {"label": "WAV 24 bits (recomendado)", "ext": "wav", "format": "WAV", "subtype": "PCM_24", "mime": "audio/wav"},
+    "wav16": {"label": "WAV 16 bits", "ext": "wav", "format": "WAV", "subtype": "PCM_16", "mime": "audio/wav"},
+    "wav32f": {"label": "WAV 32 bits float (sin ajuste de ganancia)", "ext": "wav", "format": "WAV", "subtype": "FLOAT", "mime": "audio/wav"},
+    "flac": {"label": "FLAC 24 bits (sin pérdida, ~50% del tamaño)", "ext": "flac", "format": "FLAC", "subtype": "PCM_24", "mime": "audio/flac"},
+}
+SAMPLE_RATES = [44100, 48000]
+
+
+class JobOptions(BaseModel):
+    """Opciones de separación y exportación (todas opcionales)."""
+    mode: Literal["max", "fast"] = Field("max", description="max = máxima calidad; fast = rápido (voces en una sola pista)")
+    stems: list[str] | None = Field(None, description="Pistas a generar (claves del catálogo). Vacío/null = todas las del modo")
+    combined: list[str] = Field(default_factory=list, description="Pistas combinadas: vocals_all, drums_all, percussion_all, instrumental")
+    extras: bool = Field(False, description="Añadir instrumentos individuales extra (violín, trompeta, guitarra acústica…). Más lento")
+    format: Literal["wav24", "wav16", "wav32f", "flac"] = "wav24"
+    sample_rate: Literal[44100, 48000] = 44100
+    names: Literal["es", "en"] = Field("es", description="Idioma de los nombres de archivo")
+    ascii_names: bool = Field(False, description="Quitar acentos y símbolos de los nombres (necesario para LibreTracks)")
+    number_prefix: bool = Field(True, description="Anteponer el número de pista: '03 Bajo'")
+    song_prefix: bool = Field(True, description="Anteponer el nombre de la canción: 'Canción - 03 Bajo'")
+    include_silent: bool = Field(False, description="Incluir en ZIP/manifiesto las pistas casi vacías")
+    title: str | None = Field(None, description="Nombre de la canción (por defecto, el del archivo)")
+
+
+PRESETS = {
+    "recomendado": {"label": "Recomendado", "description": "Todas las pistas en WAV 24 bits a 44,1 kHz, con nombres en español.",
+                    "options": {}},
+    "libretracks": {"label": "LibreTracks", "description": "WAV 24 bits a 48 kHz, nombres sin acentos ni prefijos: cada archivo se importa como una pista con nombre limpio.",
+                    "options": {"sample_rate": 48000, "ascii_names": True, "number_prefix": False, "song_prefix": False}},
+    "karaoke": {"label": "Karaoke / ensayo", "description": "Solo voz principal, coros e instrumental. Mucho más rápido: se saltan las etapas de instrumentos.",
+                "options": {"stems": ["lead_vocals", "backing_vocals"], "combined": ["instrumental"]}},
+    "secuencias": {"label": "Secuencias en vivo", "description": "Pistas por familias para directo: voces, bajo, guitarra, teclas, batería completa, percusión completa y efectos.",
+                   "options": {"stems": ["lead_vocals", "backing_vocals", "bass", "guitar", "piano", "synth", "organ", "strings", "brass", "woodwind", "fx"],
+                               "combined": ["drums_all", "percussion_all"], "sample_rate": 48000,
+                               "ascii_names": True, "number_prefix": False, "song_prefix": False}},
+    "todo": {"label": "Todo", "description": "Todas las pistas, las combinadas y los instrumentos individuales extra.",
+             "options": {"combined": ["vocals_all", "drums_all", "percussion_all", "instrumental"], "extras": True}},
+}
+
+
+def normalize_options(raw: dict) -> JobOptions:
+    """Valida opciones y resuelve la lista de pistas según el modo."""
+    try:
+        o = JobOptions(**raw)
+    except ValidationError as e:
+        raise HTTPException(422, f"Opciones no válidas: {e.errors()[0].get('msg')} ({'.'.join(map(str, e.errors()[0].get('loc', [])))})")
+    allowed = sp.MODE_STEMS[o.mode]
+    if o.stems is None:
+        o.stems = list(allowed)
+    else:
+        stems = []
+        for k in o.stems:
+            if k == "vocals" and o.mode == "max":
+                o.combined = sorted(set(o.combined) | {"vocals_all"})
+                continue
+            if k in ("lead_vocals", "backing_vocals") and o.mode == "fast":
+                k = "vocals"
+            if k not in sp.STEMS or k == "other":
+                raise HTTPException(422, f"Pista desconocida: {k}")
+            if k not in stems:
+                stems.append(k)
+        o.stems = [k for k in allowed if k in stems]
+    bad = [c for c in o.combined if c not in sp.COMBINED]
+    if bad:
+        raise HTTPException(422, f"Pista combinada desconocida: {bad[0]}")
+    if not o.stems and not o.combined and not o.extras:
+        raise HTTPException(422, "No has pedido ninguna pista")
+    return o
+
 
 # ---------------------------------------------------------------------------
 # Estado de trabajos (persistido en data/jobs/<id>/job.json)
@@ -57,7 +163,12 @@ _lock = threading.Lock()
 _jobs: dict[str, dict] = {}
 _queue: "queue.Queue[str]" = queue.Queue()
 _pending: list[str] = []
+_cancel: set[str] = set()
 JOB_ID_RE = re.compile(r"^[a-f0-9]{12}$")
+
+
+class JobCancelled(Exception):
+    pass
 
 
 def _job_dir(job_id: str) -> Path:
@@ -81,6 +192,11 @@ def _update(job_id: str, **kw) -> dict:
         return job
 
 
+def _check_cancel(job_id: str) -> None:
+    if job_id in _cancel:
+        raise JobCancelled()
+
+
 def _set_stage(job_id: str, key: str, status: str) -> None:
     with _lock:
         job = _jobs[job_id]
@@ -92,9 +208,12 @@ def _set_stage(job_id: str, key: str, status: str) -> None:
                 elif status in ("done", "error"):
                     s["ended_at"] = time.time()
         _save(job)
+    if status == "running":
+        _check_cancel(job_id)
 
 
 def _set_progress(job_id: str, key: str, frac: float) -> None:
+    _check_cancel(job_id)
     with _lock:
         job = _jobs[job_id]
         for s in job["stages"]:
@@ -135,16 +254,26 @@ def _load_existing() -> None:
 
 
 _load_existing()
+for _old in (DATA / "libretracks").glob("*.ltpkg") if (DATA / "libretracks").is_dir() else []:
+    if _old.stat().st_mtime < time.time() - KEEP_DAYS * 86400:
+        _old.unlink(missing_ok=True)
+
 
 # ---------------------------------------------------------------------------
-# Utilidades de audio
+# Utilidades de audio y nombres
 # ---------------------------------------------------------------------------
 _SAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
 
 def safe_name(s: str) -> str:
-    s = _SAFE.sub("_", s).strip(" .")
+    s = _SAFE.sub("-", s).strip(" .")
     return s[:120] or "cancion"
+
+
+def ascii_name(s: str) -> str:
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode()
+    s = re.sub(r"[^A-Za-z0-9 ()&+-]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip() or "Pista"
 
 
 def ffmpeg(*args: str) -> None:
@@ -174,11 +303,167 @@ def compute_peaks(data: np.ndarray, buckets: int = 1200) -> np.ndarray:
     return np.array([mono[a:b].max() if b > a else 0.0 for a, b in zip(edges[:-1], edges[1:])], dtype=np.float32)
 
 
+def output_plan(opts: JobOptions, produced: dict[str, Path]) -> list[dict]:
+    """Lista ordenada de pistas a exportar: {key, kind, label, name_es, name_en, group, color, sources}."""
+    items = []
+    for k in opts.stems:
+        if k in produced:
+            label, group, color = sp.STEMS[k]
+            items.append({"key": k, "kind": "stem", "label": label, "name_es": label, "name_en": sp.LABELS_EN[k],
+                          "group": group, "color": color, "hint": sp.HINTS.get(k, ""), "sources": [k]})
+    for c in opts.combined:
+        es, en, group, color, parts = sp.COMBINED[c]
+        src = [p for p in parts if p in produced]
+        if c == "vocals_all" and "vocals" in src:
+            src = ["vocals"]
+        if src:
+            items.append({"key": c, "kind": "combined", "label": es, "name_es": es, "name_en": en,
+                          "group": "combined", "color": color, "hint": "suma exacta de " + ", ".join(
+                              sp.STEMS[p][0] if p in sp.STEMS else "mezcla − voces" for p in src), "sources": src})
+    if opts.extras:
+        for name, (es, en) in sp.EXTRAS.items():
+            k = sp.extra_key(name)
+            if k in produced:
+                items.append({"key": k, "kind": "extra", "label": es, "name_es": es, "name_en": en,
+                              "group": "extras", "color": "#868e96",
+                              "hint": "instrumento individual: se solapa con las pistas principales", "sources": [k]})
+    return items
+
+
+def estimate_bpm(mix: Path) -> float | None:
+    """BPM aproximado (para la rejilla y el metrónomo de LibreTracks). Editable allí."""
+    try:
+        import librosa
+        y = sf.read(str(mix), dtype="float32", always_2d=True)[0].mean(axis=1)
+        y = librosa.resample(y, orig_sr=44100, target_sr=22050)
+        tempo, _ = librosa.beat.beat_track(y=y, sr=22050)
+        bpm = float(np.atleast_1d(tempo)[0])
+        return round(bpm, 1) if 30 <= bpm <= 300 else None
+    except Exception as e:  # nunca debe romper una separación
+        log.warning("No se pudo estimar el BPM: %s", e)
+        return None
+
+
+LT_GROUP_NAMES = {
+    "vocals": ("Voces", "Vocals"), "instruments": ("Instrumentos", "Instruments"),
+    "drums": ("Batería", "Drums"), "percussion": ("Percusión", "Percussion"),
+    "fx": ("Efectos", "FX"), "combined": ("Combinadas", "Combined"),
+    "extras": ("Instrumentos individuales", "Individual instruments"),
+}
+
+
+def build_ltpkg(job: dict, jd: Path, out_path: Path) -> Path:
+    """Paquete de canción de LibreTracks (.ltpkg) con el audio dentro.
+
+    Formato: ZIP con `manifest.json` (SongPackageManifest de
+    crates/libretracks-project/src/package.rs) y `audio/<archivo>`.
+    Al abrirlo, LibreTracks importa la canción en la sesión abierta, como una
+    entrada más del setlist. Una pista por stem, agrupadas en carpetas; las
+    pistas que duplicarían sonido (combinadas que se solapan con sus partes y
+    los instrumentos extra) entran silenciadas para que la mezcla suene igual
+    que la original.
+    """
+    opts = job.get("options", {})
+    lang = 1 if opts.get("names") == "en" else 0
+    tracks_out = [s for s in _exported(job)]
+    if not tracks_out:
+        raise HTTPException(409, "El trabajo no tiene pistas con sonido")
+    keys = {s["key"] for s in tracks_out if s.get("kind", "stem") == "stem"}
+
+    def overlaps(s: dict) -> bool:
+        kind = s.get("kind", "stem")
+        if kind == "extra":
+            return True
+        if kind != "combined":
+            return False
+        src = set(sp.COMBINED.get(s["key"], ("", "", "", "", []))[4])
+        if s["key"] == "instrumental":
+            return bool(keys - sp.VOCAL_KEYS)
+        return bool(src & keys)
+
+    tag = job["id"]
+    tracks, clips, folders = [], [], {}
+    duration = float(job.get("duration") or 0.0)
+    for s in tracks_out:
+        g = s.get("group", "instruments")
+        if g not in folders:
+            fid = f"sep_{tag}_folder_{g}"
+            folders[g] = fid
+            names = LT_GROUP_NAMES.get(g, (g, g))
+            tracks.append({"id": fid, "name": names[lang], "kind": "folder", "parentTrackId": None,
+                           "volume": 1.0, "pan": 0.0, "muted": False, "solo": False, "monoDownmix": False})
+        tid = f"sep_{tag}_{s['key']}"
+        name = (sp.LABELS_EN.get(s["key"]) if lang else None) or s.get("label") or s["key"]
+        if lang and s.get("kind") == "combined":
+            name = sp.COMBINED[s["key"]][1]
+        if lang and s.get("kind") == "extra":
+            name = sp.EXTRAS.get(sp.EXTRA_BY_KEY.get(s["key"], ""), (name, name))[1]
+        tracks.append({"id": tid, "name": name, "kind": "audio", "parentTrackId": folders[g],
+                       "volume": 1.0, "pan": 0.0, "muted": overlaps(s), "solo": False, "monoDownmix": False,
+                       "color": s.get("color")})
+        fpath = jd / "stems" / f"{s['key']}.{s.get('ext', 'wav')}"
+        info_ = sf.info(str(fpath))
+        dur = info_.frames / info_.samplerate
+        duration = max(duration, dur)
+        clips.append({"id": f"sep_{tag}_clip_{s['key']}", "trackId": tid,
+                      # Ruta que no existe en el destino: así LibreTracks coloca la copia
+                      # que viaja en el paquete (se empareja por nombre de archivo).
+                      "filePath": f"separador-{tag}/{s['filename']}",
+                      "timelineStartSeconds": 0.0, "sourceStartSeconds": 0.0, "durationSeconds": dur,
+                      "gain": 1.0, "fadeInSeconds": None, "fadeOutSeconds": None, "color": s.get("color")})
+    manifest = {
+        "songTitle": job.get("title") or Path(job["filename"]).stem,
+        "baseBpm": float(job.get("bpm") or 120.0),
+        "baseTimeSignature": "4/4",
+        "durationSeconds": duration,
+        "tracks": tracks,
+        "clips": clips,
+        "bundledAudio": True,
+    }
+    tmp = out_path.with_suffix(".tmp")
+    with zipfile.ZipFile(tmp, "w", allowZip64=True) as z:
+        z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=1),
+                   compress_type=zipfile.ZIP_DEFLATED)
+        for s in tracks_out:
+            z.write(jd / "stems" / f"{s['key']}.{s.get('ext', 'wav')}", arcname=f"audio/{s['filename']}",
+                    compress_type=zipfile.ZIP_STORED)
+    tmp.replace(out_path)
+    return out_path
+
+
+def _is_local(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    return host in ("127.0.0.1", "::1", "localhost")
+
+
+def open_with_os(path: Path) -> None:
+    """Abre un archivo con la app asociada del sistema (LibreTracks para .ltpkg)."""
+    import platform
+    system = platform.system()
+    if system == "Windows":
+        os.startfile(str(path))  # type: ignore[attr-defined]
+    elif system == "Darwin":
+        subprocess.run(["open", str(path)], check=True, timeout=20)
+    else:
+        if not shutil.which("xdg-open"):
+            raise RuntimeError("este sistema no tiene un abridor de archivos (xdg-open)")
+        subprocess.run(["xdg-open", str(path)], check=True, timeout=20)
+
+
+GROUPS = sp.GROUPS + [
+    {"key": "combined", "label": "Pistas combinadas"},
+    {"key": "extras", "label": "Instrumentos individuales (extra)"},
+]
+
+
 # ---------------------------------------------------------------------------
 # Worker
 # ---------------------------------------------------------------------------
 def process(job_id: str) -> None:
     job = _jobs[job_id]
+    if job["status"] == "canceled":
+        return
+    opts = JobOptions(**job["options"])
     jd = JOBS / job_id
     work = jd / "work"
     out = jd / "stems"
@@ -198,54 +483,95 @@ def process(job_id: str) -> None:
         _update(job_id, duration=dur)
         _set_stage(job_id, "prep", "done")
 
-        # 2. Separación
-        stems = sp.run_pipeline(
-            job["mode"], mix, work, MODELS,
+        bpm = estimate_bpm(mix)
+        if bpm:
+            _update(job_id, bpm=bpm)
+
+        # 2. Separación (solo las etapas que hacen falta)
+        plan = sp.make_plan(opts.mode, set(opts.stems), set(opts.combined), opts.extras)
+        produced = sp.run_pipeline(
+            opts.mode, mix, work, MODELS,
             lambda k, s: _set_stage(job_id, k, s),
             lambda k, f: _set_progress(job_id, k, f),
+            plan=plan,
         )
 
-        # 3. Exportación: WAV final, preview MP3 y forma de onda
+        # 3. Exportación en el formato pedido + preview MP3 + forma de onda
         _set_stage(job_id, "finish", "running")
-        song = safe_name(Path(job["filename"]).stem)
-        order = [k for k in sp.STEMS if k in stems]
+        items = output_plan(opts, produced)
+        n = len(sp.read(mix))
+
+        def render(item) -> np.ndarray:
+            acc = None
+            for s_ in item["sources"]:
+                x = sp._fit(sp.read(produced[s_]), n)
+                acc = x if acc is None else acc + x
+            return acc
+
         # Pico máximo entre todas las pistas (pueden superar 1.0 por cancelaciones de fase)
         gmax = 0.0
-        for k in order:
-            d = sf.read(str(stems[k]), dtype="float32", always_2d=True)[0]
-            gmax = max(gmax, float(np.abs(d).max()) if d.size else 0.0)
+        for it in items:
+            _check_cancel(job_id)
+            gmax = max(gmax, float(np.abs(render(it)).max()))
         gmax = gmax or 1.0
-        # Ganancia COMÚN para formatos que no admiten > 0 dBFS (24 bits y previews MP3):
-        # así se evita recortar sin alterar el balance entre pistas.
+        # Ganancia COMÚN para formatos que no admiten > 0 dBFS: evita recortar sin alterar el balance.
         common = min(1.0, 0.989 / gmax)
-        wav_gain = 1.0 if WAV_SUBTYPE == "FLOAT" else common
+        fmt = FORMATS[opts.format]
+        gain = 1.0 if fmt["subtype"] == "FLOAT" else common
+        song = safe_name(opts.title or Path(job["filename"]).stem)
+        if opts.ascii_names:
+            song = ascii_name(song)
 
         result = []
-        for i, key in enumerate(order, 1):
-            label, group, color = sp.STEMS[key]
-            data = sf.read(str(stems[key]), dtype="float32", always_2d=True)[0]
-            fname = f"{song} - {i:02d} {safe_name(label)}.wav"
-            wav = out / f"{key}.wav"
-            sf.write(str(wav), data * wav_gain, 44100, subtype=WAV_SUBTYPE)
-            prev = work / f"prev_{key}.wav"
+        for it in items:
+            _check_cancel(job_id)
+            data = render(it)
+            name = it["name_en"] if opts.names == "en" else it["name_es"]
+            name = ascii_name(name) if opts.ascii_names else safe_name(name)
+            audio = data * gain
+            if opts.sample_rate != 44100:
+                import soxr
+                audio = soxr.resample(audio, 44100, opts.sample_rate, quality="VHQ").astype(np.float32)
+            if fmt["subtype"] != "FLOAT":
+                audio = np.clip(audio, -1.0, 1.0)
+            sf.write(str(out / f"{it['key']}.{fmt['ext']}"), audio, opts.sample_rate,
+                     format=fmt["format"], subtype=fmt["subtype"])
+            del audio
+            prev = work / f"prev_{it['key']}.wav"
             sf.write(str(prev), data * common, 44100, subtype="FLOAT")
-            ffmpeg("-i", str(prev), "-c:a", "libmp3lame", "-b:a", PREVIEW_BITRATE, str(out / f"{key}.mp3"))
+            ffmpeg("-i", str(prev), "-c:a", "libmp3lame", "-b:a", PREVIEW_BITRATE, str(out / f"{it['key']}.mp3"))
             prev.unlink(missing_ok=True)
-            peaks = compute_peaks(data)
-            # Normalización global con curva de raíz para que las pistas suaves se vean
-            vis = np.sqrt(np.clip(peaks / gmax, 0, 1))
-            (out / f"{key}.json").write_text(json.dumps({"peaks": [round(float(x), 3) for x in vis]}))
+            vis = np.sqrt(np.clip(compute_peaks(data) / gmax, 0, 1))
+            (out / f"{it['key']}.json").write_text(json.dumps({"peaks": [round(float(x), 3) for x in vis]}))
             rms = float(np.sqrt(np.mean(np.square(data)))) if data.size else 0.0
             peak = float(np.abs(data).max()) if data.size else 0.0
             result.append({
-                "key": key, "label": label, "hint": sp.HINTS.get(key, ""), "group": group, "color": color, "filename": fname,
-                "silent": peak < 0.01 or rms < 0.0015,
-                "rms_db": round(20 * np.log10(max(rms, 1e-9)), 1),
+                "key": it["key"], "kind": it["kind"], "label": it["label"], "name": name, "hint": it["hint"],
+                "group": it["group"], "color": it["color"], "ext": fmt["ext"],
+                "silent": peak < 0.01 or rms < 0.0015, "rms_db": round(20 * np.log10(max(rms, 1e-9)), 1),
             })
+        # Nombres de archivo: numeración consecutiva entre las pistas que se entregan
+        num = 0
+        for r in result:
+            exported = opts.include_silent or not r["silent"]
+            if exported:
+                num += 1
+            fname = (f"{num:02d} " if opts.number_prefix and exported else "") + r["name"]
+            if opts.song_prefix:
+                fname = f"{song} - {fname}"
+            r["filename"] = f"{fname}.{fmt['ext']}"
         _set_stage(job_id, "finish", "done")
-        _update(job_id, status="done", ended_at=time.time(), stems=result)
+        _update(job_id, status="done", ended_at=time.time(), stems=result, gain_db=round(20 * np.log10(gain), 2))
         shutil.rmtree(work, ignore_errors=True)
         log.info("Trabajo %s terminado en %.0f s", job_id, time.time() - job["started_at"])
+    except JobCancelled:
+        log.info("Trabajo %s cancelado", job_id)
+        with _lock:
+            for s in job["stages"]:
+                if s["status"] == "running":
+                    s["status"] = "error"
+        _update(job_id, status="canceled", error="Cancelado por el usuario.", ended_at=time.time())
+        shutil.rmtree(work, ignore_errors=True)
     except Exception as e:
         log.error("Trabajo %s falló:\n%s", job_id, traceback.format_exc())
         with _lock:
@@ -253,6 +579,8 @@ def process(job_id: str) -> None:
                 if s["status"] == "running":
                     s["status"] = "error"
         _update(job_id, status="error", error=f"{type(e).__name__}: {e}", ended_at=time.time())
+    finally:
+        _cancel.discard(job_id)
 
 
 def worker() -> None:
@@ -262,25 +590,113 @@ def worker() -> None:
             if job_id in _pending:
                 _pending.remove(job_id)
         try:
-            process(job_id)
+            if job_id in _jobs:
+                process(job_id)
         finally:
             _queue.task_done()
 
 
 threading.Thread(target=worker, daemon=True, name="stem-worker").start()
 
+
 # ---------------------------------------------------------------------------
-# API
+# Seguridad (token opcional)
 # ---------------------------------------------------------------------------
-@app.get("/")
-def index():
-    return FileResponse(BASE / "static" / "index.html")
+def require_token(request: Request) -> None:
+    if not API_TOKEN:
+        return
+    auth = request.headers.get("authorization", "")
+    tok = auth[7:].strip() if auth.lower().startswith("bearer ") else request.query_params.get("token", "")
+    if tok != API_TOKEN:
+        raise HTTPException(401, "Falta el token de la API o no es correcto")
 
 
-@app.post("/api/jobs")
-async def create_job(file: UploadFile = File(...), mode: str = Form("max")):
-    if mode not in ("max", "fast"):
-        raise HTTPException(400, "Modo no válido")
+# ---------------------------------------------------------------------------
+# API v1
+# ---------------------------------------------------------------------------
+api = APIRouter(dependencies=[Depends(require_token)])
+
+
+def _public(job: dict) -> dict:
+    """Vista pública de un trabajo, con las URLs de cada pista."""
+    out = json.loads(json.dumps(job))
+    out.pop("upload_name", None)
+    out["queue_position"] = _pending.index(job["id"]) + 1 if job["id"] in _pending else 0
+    out.setdefault("options", {"mode": job.get("mode", "max")})
+    base = f"/api/v1/jobs/{job['id']}"
+    out["groups"] = GROUPS
+    for s in out.get("stems", []):
+        k, ext = s["key"], s.get("ext", "wav")
+        s.setdefault("kind", "stem")
+        s.setdefault("name", s.get("label"))
+        s["download_url"] = f"{base}/stems/{k}.{ext}"
+        s["wav_url"] = s["download_url"]  # compatibilidad
+        s["preview_url"] = f"{base}/stems/{k}.mp3"
+        s["peaks_url"] = f"{base}/stems/{k}.json"
+    if job["status"] == "done":
+        out["zip_url"] = f"{base}/zip"
+        out["manifest_url"] = f"{base}/manifest"
+        out["ltpkg_url"] = f"{base}/libretracks.ltpkg"
+    done = sum(1 for s in job["stages"] if s["status"] == "done")
+    running = next((s for s in job["stages"] if s["status"] == "running"), None)
+    out["progress"] = round((done + (running.get("progress", 0) if running else 0)) / max(1, len(job["stages"])), 3)
+    return out
+
+
+@api.get("/info", tags=["Información"], summary="Capacidades, catálogo de pistas, presets y opciones")
+def info(request: Request):
+    return {
+        "name": "Separador de secuencias", "version": VERSION,
+        "libretracks": {"package": True, "can_open_here": _is_local(request) and OPEN_ENABLED},
+        "device": DEVICE, "precision": sp.precision_name(), "cache_models": sp.CACHE_MODELS,
+        "limits": {"max_upload_mb": MAX_UPLOAD_MB, "keep_days": KEEP_DAYS},
+        "auth_required": bool(API_TOKEN),
+        "modes": [
+            {"key": "max", "label": "Máxima calidad", "stems": sp.MODE_STEMS["max"],
+             "description": "Modelos especializados por parte; separa voz principal y coros."},
+            {"key": "fast", "label": "Rápido", "stems": sp.MODE_STEMS["fast"],
+             "description": "Una pasada de MVSep Mega 53; voces en una sola pista. 3–4 veces más rápido."},
+        ],
+        "groups": GROUPS,
+        "stems": [{"key": k, "label": v[0], "label_en": sp.LABELS_EN[k], "group": v[1], "color": v[2],
+                   "hint": sp.HINTS.get(k, ""), "modes": [m for m in ("max", "fast") if k in sp.MODE_STEMS[m]]}
+                  for k, v in sp.STEMS.items() if k != "other"],
+        "combined": [{"key": k, "label": v[0], "label_en": v[1], "color": v[3], "sources": v[4]}
+                     for k, v in sp.COMBINED.items()],
+        "extras": [{"key": sp.extra_key(k), "label": v[0], "label_en": v[1]} for k, v in sp.EXTRAS.items()],
+        "formats": [{"key": k, "label": v["label"], "ext": v["ext"]} for k, v in FORMATS.items()],
+        "sample_rates": SAMPLE_RATES,
+        "defaults": JobOptions().model_dump(),
+        "presets": [{"key": k, **v} for k, v in PRESETS.items()],
+    }
+
+
+@api.get("/presets", tags=["Información"], summary="Presets de opciones")
+def presets():
+    return [{"key": k, **v} for k, v in PRESETS.items()]
+
+
+@api.post("/jobs", tags=["Trabajos"], summary="Subir una canción y empezar a separarla")
+async def create_job(
+    file: UploadFile = File(..., description="Audio: WAV, FLAC, MP3, M4A, OGG, AIFF…"),
+    options: str | None = Form(None, description="JSON con las opciones (ver JobOptions)"),
+    preset: str | None = Form(None, description="Preset: recomendado, libretracks, karaoke, secuencias, todo"),
+    mode: str | None = Form(None, description="Atajo de options.mode"),
+):
+    raw: dict = {}
+    if preset:
+        if preset not in PRESETS:
+            raise HTTPException(422, f"Preset desconocido: {preset}")
+        raw.update(PRESETS[preset]["options"])
+    if options:
+        try:
+            raw.update(json.loads(options))
+        except json.JSONDecodeError:
+            raise HTTPException(422, "options no es un JSON válido")
+    if mode:
+        raw["mode"] = mode
+    opts = normalize_options(raw)
+
     job_id = uuid.uuid4().hex[:12]
     jd = JOBS / job_id
     jd.mkdir(parents=True)
@@ -296,15 +712,19 @@ async def create_job(file: UploadFile = File(...), mode: str = Form("max")):
                 raise HTTPException(413, f"El archivo supera el límite de {MAX_UPLOAD_MB} MB")
             f.write(chunk)
 
+    plan = sp.make_plan(opts.mode, set(opts.stems), set(opts.combined), opts.extras)
     job = {
         "id": job_id,
         "filename": file.filename or "cancion",
+        "title": opts.title or Path(file.filename or "cancion").stem,
         "upload_name": upload.name,
-        "mode": mode,
+        "mode": opts.mode,
+        "options": opts.model_dump(),
+        "preset": preset,
         "status": "queued",
         "created_at": time.time(),
         "device": DEVICE,
-        "stages": [{"key": s.key, "label": s.label, "status": "pending"} for s in sp.stages_for(mode)],
+        "stages": [{"key": s.key, "label": s.label, "status": "pending"} for s in sp.stages_for(opts.mode, plan)],
         "stems": [],
         "error": None,
     }
@@ -313,72 +733,172 @@ async def create_job(file: UploadFile = File(...), mode: str = Form("max")):
         _pending.append(job_id)
         _save(job)
     _queue.put(job_id)
-    return {"id": job_id}
+    return {"id": job_id, "status": "queued", "url": f"/api/v1/jobs/{job_id}"}
 
 
-@app.get("/api/jobs/{job_id}")
+@api.get("/jobs", tags=["Trabajos"], summary="Lista de trabajos (más recientes primero)")
+def list_jobs(status: str | None = None, limit: int = 100):
+    with _lock:
+        jobs = sorted(_jobs.values(), key=lambda j: j.get("created_at", 0), reverse=True)
+        out = []
+        for j in jobs:
+            if status and j["status"] != status:
+                continue
+            p = _public(j)
+            out.append({k: p.get(k) for k in ("id", "title", "filename", "mode", "status", "progress", "queue_position",
+                                              "created_at", "started_at", "ended_at", "duration", "error", "preset")}
+                       | {"tracks": len(_exported(j)) if j.get("stems") else 0})
+            if len(out) >= limit:
+                break
+    return out
+
+
+@api.get("/jobs/{job_id}", tags=["Trabajos"], summary="Estado, etapas, progreso y pistas de un trabajo")
 def get_job(job_id: str):
     _job_dir(job_id)
     with _lock:
         job = _jobs.get(job_id)
         if not job:
             raise HTTPException(404, "Trabajo no encontrado")
-        out = json.loads(json.dumps(job))
-        out["queue_position"] = _pending.index(job_id) + 1 if job_id in _pending else 0
-    base = f"/api/jobs/{job_id}"
-    out["groups"] = sp.GROUPS
-    for s in out["stems"]:
-        k = s["key"]
-        s["wav_url"] = f"{base}/stems/{k}.wav"
-        s["preview_url"] = f"{base}/stems/{k}.mp3"
-        s["peaks_url"] = f"{base}/stems/{k}.json"
+        out = _public(job)
     return JSONResponse(out, headers={"Cache-Control": "no-store"})
 
 
-@app.get("/api/jobs/{job_id}/stems/{name}")
-def get_stem(job_id: str, name: str):
-    jd = _job_dir(job_id)
-    job = _jobs.get(job_id)
-    m = re.match(r"^([a-z_]+)\.(wav|mp3|json)$", name)
-    if not job or not m:
-        raise HTTPException(404)
-    key, ext = m.groups()
-    path = jd / "stems" / f"{key}.{ext}"
-    if not path.exists():
-        raise HTTPException(404)
-    if ext == "wav":
-        fname = next((s["filename"] for s in job["stems"] if s["key"] == key), f"{key}.wav")
-        return FileResponse(path, media_type="audio/wav", filename=fname)
-    media = {"mp3": "audio/mpeg", "json": "application/json"}[ext]
-    return FileResponse(path, media_type=media)
+@api.post("/jobs/{job_id}/cancel", tags=["Trabajos"], summary="Cancelar un trabajo en cola o en proceso")
+def cancel_job(job_id: str):
+    _job_dir(job_id)
+    with _lock:
+        job = _jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "Trabajo no encontrado")
+        if job["status"] == "queued":
+            if job_id in _pending:
+                _pending.remove(job_id)
+            job.update(status="canceled", error="Cancelado por el usuario.", ended_at=time.time())
+            _save(job)
+            return {"ok": True, "status": "canceled"}
+        if job["status"] != "running":
+            raise HTTPException(409, "El trabajo ya terminó")
+        _cancel.add(job_id)
+    return {"ok": True, "status": "canceling"}
 
 
-@app.get("/api/jobs/{job_id}/zip")
-def get_zip(job_id: str):
-    jd = _job_dir(job_id)
-    job = _jobs.get(job_id)
-    if not job or job["status"] != "done":
-        raise HTTPException(404)
-    song = safe_name(Path(job["filename"]).stem)
-    # El ZIP se genera al pedirlo y se borra al terminar la descarga (no ocupa disco).
-    tmp = jd / f"zip-{uuid.uuid4().hex[:8]}.tmp"
-    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
-        for s in job["stems"]:
-            z.write(jd / "stems" / f"{s['key']}.wav", arcname=f"{song}/{s['filename']}")
-    return FileResponse(tmp, media_type="application/zip", filename=f"{song} - pistas.zip",
-                        background=BackgroundTask(tmp.unlink, missing_ok=True))
-
-
-@app.delete("/api/jobs/{job_id}")
+@api.delete("/jobs/{job_id}", tags=["Trabajos"], summary="Borrar un trabajo y sus pistas del disco")
 def delete_job(job_id: str):
-    """Borra la canción y sus pistas del disco."""
     jd = _job_dir(job_id)
     with _lock:
         job = _jobs.get(job_id)
         if not job:
             raise HTTPException(404, "Trabajo no encontrado")
         if job["status"] in ("queued", "running"):
-            raise HTTPException(409, "No se puede borrar mientras se procesa")
+            raise HTTPException(409, "No se puede borrar mientras se procesa: cancélalo primero")
         _jobs.pop(job_id, None)
     shutil.rmtree(jd, ignore_errors=True)
+    for f in (DATA / "libretracks").glob(f"*({job_id[:6]}).ltpkg"):
+        f.unlink(missing_ok=True)
     return {"ok": True}
+
+
+def _done_job(job_id: str) -> tuple[Path, dict]:
+    jd = _job_dir(job_id)
+    job = _jobs.get(job_id)
+    if not job or job["status"] != "done":
+        raise HTTPException(404, "El trabajo no existe o no ha terminado")
+    return jd, job
+
+
+def _exported(job: dict) -> list[dict]:
+    inc = job.get("options", {}).get("include_silent", False)
+    return [s for s in job["stems"] if inc or not s.get("silent")]
+
+
+@api.get("/jobs/{job_id}/stems/{name}", tags=["Descargas"], summary="Una pista: <clave>.wav|flac (descarga), .mp3 (preview), .json (forma de onda)")
+def get_stem(job_id: str, name: str):
+    jd = _job_dir(job_id)
+    job = _jobs.get(job_id)
+    m = re.match(r"^([a-z_]+)\.(wav|flac|mp3|json)$", name)
+    if not job or not m:
+        raise HTTPException(404)
+    key, ext = m.groups()
+    path = jd / "stems" / f"{key}.{ext}"
+    if not path.exists():
+        raise HTTPException(404)
+    if ext in ("wav", "flac"):
+        fname = next((s["filename"] for s in job["stems"] if s["key"] == key), f"{key}.{ext}")
+        return FileResponse(path, media_type=f"audio/{ext}", filename=fname)
+    media = {"mp3": "audio/mpeg", "json": "application/json"}[ext]
+    return FileResponse(path, media_type=media)
+
+
+@api.get("/jobs/{job_id}/manifest", tags=["Descargas"], summary="Manifiesto para importar las pistas en otra app")
+def manifest(job_id: str):
+    _, job = _done_job(job_id)
+    opts = job.get("options", {})
+    base = f"/api/v1/jobs/{job_id}"
+    return {
+        "id": job_id, "title": job.get("title") or Path(job["filename"]).stem, "source_filename": job["filename"],
+        "duration_seconds": job.get("duration"), "sample_rate": opts.get("sample_rate", 44100),
+        "format": opts.get("format", "wav24"), "mode": job.get("mode"), "gain_db": job.get("gain_db", 0.0),
+        "tracks": [{"key": s["key"], "name": s.get("name", s["label"]), "label": s["label"], "kind": s.get("kind", "stem"),
+                    "group": s["group"], "color": s["color"], "file": s["filename"], "silent": s["silent"],
+                    "rms_db": s["rms_db"], "url": f"{base}/stems/{s['key']}.{s.get('ext', 'wav')}"}
+                   for s in _exported(job)],
+        "zip_url": f"{base}/zip",
+    }
+
+
+@api.get("/jobs/{job_id}/zip", tags=["Descargas"], summary="Todas las pistas en un ZIP")
+def get_zip(job_id: str):
+    jd, job = _done_job(job_id)
+    song = safe_name(job.get("title") or Path(job["filename"]).stem)
+    if job.get("options", {}).get("ascii_names"):
+        song = ascii_name(song)
+    # El ZIP se genera al pedirlo y se borra al terminar la descarga (no ocupa disco).
+    tmp = jd / f"zip-{uuid.uuid4().hex[:8]}.tmp"
+    with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as z:
+        for s in _exported(job):
+            z.write(jd / "stems" / f"{s['key']}.{s.get('ext', 'wav')}", arcname=f"{song}/{s['filename']}")
+    return FileResponse(tmp, media_type="application/zip", filename=f"{song}.zip",
+                        background=BackgroundTask(tmp.unlink, missing_ok=True))
+
+
+def _ltpkg_name(job: dict) -> str:
+    return safe_name(job.get("title") or Path(job["filename"]).stem) + ".ltpkg"
+
+
+@api.get("/jobs/{job_id}/libretracks.ltpkg", tags=["Descargas"],
+         summary="Paquete de canción de LibreTracks (.ltpkg): abrirlo añade la canción al setlist")
+def get_ltpkg(job_id: str):
+    jd, job = _done_job(job_id)
+    tmp = jd / f"ltpkg-{uuid.uuid4().hex[:8]}.ltpkg"
+    build_ltpkg(job, jd, tmp)
+    return FileResponse(tmp, media_type="application/x-libretracks-package", filename=_ltpkg_name(job),
+                        background=BackgroundTask(tmp.unlink, missing_ok=True))
+
+
+@api.post("/jobs/{job_id}/libretracks/open", tags=["Descargas"],
+          summary="Enviar a LibreTracks en este equipo: crea el .ltpkg y lo abre con LibreTracks")
+def open_in_libretracks(job_id: str, request: Request):
+    jd, job = _done_job(job_id)
+    if not OPEN_ENABLED or not _is_local(request):
+        raise HTTPException(403, "Solo se puede abrir LibreTracks cuando el separador corre en este mismo equipo")
+    out_dir = DATA / "libretracks"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Un nombre único por canción: LibreTracks importa desde aquí y luego el archivo sobra
+    path = out_dir / f"{Path(_ltpkg_name(job)).stem} ({job_id[:6]}).ltpkg"
+    build_ltpkg(job, jd, path)
+    try:
+        open_with_os(path)
+    except Exception as e:
+        raise HTTPException(500, f"No se pudo abrir LibreTracks: {e}")
+    return {"ok": True, "path": str(path)}
+
+
+app.include_router(api, prefix="/api/v1")
+# Rutas antiguas (/api/...) por compatibilidad, ocultas en la documentación
+app.include_router(api, prefix="/api", include_in_schema=False)
+
+
+@app.get("/", include_in_schema=False)
+def index():
+    return FileResponse(BASE / "static" / "index.html")

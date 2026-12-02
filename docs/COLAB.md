@@ -17,7 +17,18 @@ Google Colab presta una **GPU gratuita**. Con ella el separador trabaja en **má
 - **El enlace cambia en cada sesión.** Cada vez que ejecutes el cuaderno, copia el enlace nuevo y pégalo en LibreTracks. Si la sesión terminó, LibreTracks lo avisa al abrir la ventana.
 - **Límites del plan gratuito:** Colab desconecta tras un rato sin actividad (unos 90 minutos) y las sesiones duran como mucho unas 12 horas. Algunos días puede no haber GPU libre; inténtalo más tarde. Al desconectarse se pierden las canciones procesadas: descárgalas o envíalas a LibreTracks antes.
 - **Privacidad:** el token aleatorio impide que otra persona use tu separador aunque conozca la dirección.
-- **Alternativa también gratuita:** Kaggle Notebooks ofrece unas 30 h de GPU a la semana (hay que verificar la cuenta con un teléfono para activar internet y la GPU). El mismo cuaderno funciona con pequeños cambios de rutas (`/kaggle/working` en lugar de `/content`).
+
+## Si Colab dice "No hay ningún backend con GPU disponible"
+
+Google reparte sus GPU gratis según la demanda y lo que hayas usado últimamente. Tienes tres opciones:
+
+1. **Cancelar y probar más tarde** (a veces basta con media hora; de noche suele haber más libres).
+2. **Kaggle, también gratis (≈30 h de GPU a la semana)**, con el mismo cuaderno:
+   1. Crea una cuenta en kaggle.com y verifica tu teléfono (*Settings → Phone verification*). Sin eso Kaggle no deja usar GPU ni internet.
+   2. Abre [este enlace](https://kaggle.com/kernels/welcome?src=https://github.com/ByYiye29/separador_secuencias_xyiye/blob/main/colab/Separador_Colab.ipynb).
+   3. En el panel derecho (*Session options*): **Accelerator → GPU T4 x2** e **Internet → On**.
+   4. **Run All**. Al final sale el mismo botón **"📋 Copiar enlace"**; pégalo en LibreTracks igual que con Colab.
+3. **Conectar sin GPU** en Colab: funciona, pero una canción en "Máxima calidad" puede tardar más de una hora. Si lo haces, elige "Rápido" en LibreTracks.
 
 ## Cómo funciona
 

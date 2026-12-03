@@ -18,9 +18,14 @@
 from __future__ import annotations
 
 import gc
+import json
 import logging
 import os
+import queue
 import re
+import subprocess
+import sys
+import threading
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -594,6 +599,118 @@ class Runner:
 
 
 # ---------------------------------------------------------------------------
+# Segunda GPU (Kaggle «T4 x2»): etapas independientes en otro proceso
+# ---------------------------------------------------------------------------
+def _second_gpu() -> str | None:
+    """Identificador de la GPU para el segundo proceso, o None si no hay que usarlo.
+
+    STEM_MULTI_GPU: "auto" (por defecto: si hay 2 o más GPU NVIDIA), "0" para
+    desactivarlo, "force" para usarlo siempre (pruebas: en CPU corre en CPU).
+    """
+    mode = os.environ.get("STEM_MULTI_GPU", "auto").lower()
+    if mode in ("0", "false", "no", "off"):
+        return None
+    if mode == "force":
+        return _visible_gpus()[1] if DEVICE_KIND == "cuda" and torch.cuda.device_count() >= 2 else ""
+    if DEVICE_KIND != "cuda" or torch.cuda.device_count() < 2:
+        return None
+    return _visible_gpus()[1]
+
+
+def _visible_gpus() -> list[str]:
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if vis:
+        return [v.strip() for v in vis.split(",") if v.strip()]
+    return [str(i) for i in range(torch.cuda.device_count())]
+
+
+class _GpuWorker:
+    """Lanza gpu_worker.py en otra GPU y traduce sus eventos a on_stage/on_progress.
+
+    Los avisos se entregan siempre desde el hilo principal (pump), así una
+    cancelación del usuario se lanza donde el pipeline la espera.
+    """
+
+    def __init__(self, gpu: str, model_dir: Path, work_dir: Path, tasks: list[dict]):
+        self.tasks = tasks
+        self.results: dict[str, dict[str, Path]] = {}
+        self.failed: str | None = None
+        self.started: set[str] = set()
+        self._eof = False
+        self._events: "queue.Queue[dict | None]" = queue.Queue()
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu, "STEM_MULTI_GPU": "0", "PYTHONUNBUFFERED": "1"}
+        spec = json.dumps({"model_dir": str(model_dir), "work_dir": str(work_dir), "tasks": tasks})
+        self._log = open(work_dir / "gpu_worker.log", "a")
+        self.proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve().with_name("gpu_worker.py")), spec],
+            stdout=subprocess.PIPE, stderr=self._log, text=True, env=env)
+        threading.Thread(target=self._read, daemon=True).start()
+        log.info("Segunda GPU (%s): %s", gpu or "CPU", [t["key"] for t in tasks])
+
+    def _read(self) -> None:
+        for line in self.proc.stdout:
+            if line.startswith("@@LT "):
+                try:
+                    self._events.put(json.loads(line[5:]))
+                except ValueError:
+                    pass
+        self._events.put(None)
+
+    def pump(self, on_stage, on_progress) -> bool:
+        """Entrega los eventos pendientes. False cuando el proceso ya terminó y no queda nada."""
+        while not self._eof:
+            try:
+                ev = self._events.get_nowait()
+            except queue.Empty:
+                return True
+            if ev is None:
+                # Se recuerda: el fin puede llegar durante un aviso de progreso de Mega,
+                # antes de que wait() lo busque.
+                self._eof = True
+                break
+            if "start" in ev:
+                self.started.add(ev["start"])
+                on_stage(ev["start"], "running")
+            elif "progress" in ev and on_progress and ev["progress"]:
+                on_progress(ev["progress"], ev["frac"])
+            elif "done" in ev:
+                self.results[ev["done"]] = {k: Path(v) for k, v in ev["files"].items()}
+                on_stage(ev["done"], "done")
+            elif "error" in ev:
+                self.failed = ev.get("message") or "error"
+        return False
+
+    def wait(self, on_stage, on_progress) -> None:
+        while self.pump(on_stage, on_progress):
+            time.sleep(0.2)
+        self.proc.wait()
+        self._log.close()
+        if self.proc.returncode and not self.failed:
+            self.failed = f"el proceso terminó con código {self.proc.returncode}"
+        if self.failed:
+            log.warning("La segunda GPU falló (%s); se repite en la principal. Detalle en gpu_worker.log",
+                        self.failed)
+
+    def kill(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+        self._log.close()
+
+
+def run_extras(r: "Runner", instrumental: Path, xdir: Path, n: int) -> dict[str, Path]:
+    """Instrumentos individuales extra con Mega 53 completo -> {clave: ruta}."""
+    xdir.mkdir(exist_ok=True)
+    res = r.run_mega(instrumental, list(EXTRAS), full=True)
+    out = {}
+    for name in EXTRAS:
+        key = extra_key(name)
+        out[key] = write(xdir / f"{key}.wav", _fit(res[name], n))
+    del res
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
 def run_pipeline(
@@ -614,11 +731,17 @@ def run_pipeline(
     """
     plan = plan or Plan()
     current = {"key": None}
-    r = Runner(model_dir, work_dir, lambda f: on_progress and current["key"] and on_progress(current["key"], f))
+    workers: list[_GpuWorker] = []
+
+    def progress(f: float) -> None:
+        if on_progress and current["key"]:
+            on_progress(current["key"], f)
+        for w in workers:  # avisos de la segunda GPU, desde este hilo
+            w.pump(on_stage, on_progress)
+
+    r = Runner(model_dir, work_dir, progress)
+    gpu2 = _second_gpu() if mode != "fast" else None
     final: dict[str, Path] = {}
-    n = len(read(input_wav))
-    mdir = work_dir / "mega"
-    mdir.mkdir(exist_ok=True)
 
     def stage(key: str):
         class _Ctx:
@@ -632,8 +755,34 @@ def run_pipeline(
 
         return _Ctx()
 
+    try:
+        return _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, plan,
+                           r, stage, final, workers, gpu2)
+    finally:
+        for w in workers:  # cancelación o error: no dejar el segundo proceso vivo
+            w.kill()
+
+
+def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, plan,
+                r, stage, final, workers, gpu2) -> dict[str, Path]:
+    n = len(read(input_wav))
+    mdir = work_dir / "mega"
+    mdir.mkdir(exist_ok=True)
+
+    def run_local(task: dict) -> dict[str, Path]:
+        with stage(task["key"]):
+            return r.run_model(task["model"], Path(task["input"]), task["out_sub"])
+
+    def join(worker: _GpuWorker) -> None:
+        worker.wait(on_stage, on_progress)
+        workers.remove(worker)
+
     # 1-3. Voces + instrumentos principales ---------------------------------
     mg = None
+    side_tasks: list[dict] = []
+    side_res: dict[str, dict[str, Path]] = {}
+    side_worker = None
+    silent = False
     if mode == "fast":
         # Una sola pasada de Mega sobre la mezcla completa. HTDemucs metía efectos y
         # congas en la voz (42%); Mega los clasifica mucho mejor con un coste similar.
@@ -649,50 +798,89 @@ def run_pipeline(
             s = r.run_model(M_VOCALS, input_wav, "vocals")
             vocals, instrumental = s["vocals"], s["instrumental"]
         if plan.split_vocals:
-            with stage("karaoke"):
-                v = read(vocals)
-                if float(np.sqrt(np.mean(v ** 2))) < 10 ** (-55 / 20):
-                    # Canción instrumental: no hace falta separar voz principal y coros
+            v = read(vocals)
+            silent = float(np.sqrt(np.mean(v ** 2))) < 10 ** (-55 / 20)
+            if silent:
+                # Canción instrumental: no hace falta separar voz principal y coros
+                with stage("karaoke"):
                     final["lead_vocals"] = vocals
                     final["backing_vocals"] = write(work_dir / "backing_empty.wav", np.zeros_like(v))
-                else:
-                    s = r.run_model(M_KARAOKE, vocals, "karaoke")
-                    # El modelo karaoke llama "Vocals" a la voz principal e "Instrumental" a los coros
-                    final["lead_vocals"] = s["vocals"]
-                    final["backing_vocals"] = s["instrumental"]
-                del v
-        else:
-            final["vocals"] = vocals
+            del v
+        # Voz principal/coros y bajo/guitarra/piano no dependen de Mega: con dos GPU
+        # van en la segunda mientras Mega ocupa la primera.
+        if plan.split_vocals and not silent:
+            side_tasks.append({"key": "karaoke", "kind": "model", "model": M_KARAOKE,
+                               "input": str(vocals), "out_sub": "karaoke"})
         if plan.full:
-            with stage("sw6"):
-                s = r.run_model(M_SW6, instrumental, "sw6")
+            side_tasks.append({"key": "sw6", "kind": "model", "model": M_SW6,
+                               "input": str(instrumental), "out_sub": "sw6"})
+        if gpu2 is not None and plan.full and side_tasks:
+            side_worker = _GpuWorker(gpu2, model_dir, work_dir, side_tasks)
+            workers.append(side_worker)
+        else:
+            for task in side_tasks:
+                side_res[task["key"]] = run_local(task)
+
+    def apply_side() -> None:
+        """Pistas de karaoke y SW6, en el mismo orden que sin segunda GPU (mismas sumas)."""
+        if mode != "fast":
+            if plan.split_vocals:
+                if not silent:
+                    # El modelo karaoke llama "Vocals" a la voz principal e "Instrumental" a los coros
+                    final["lead_vocals"] = side_res["karaoke"]["vocals"]
+                    final["backing_vocals"] = side_res["karaoke"]["instrumental"]
+            else:
+                final["vocals"] = vocals
+            if plan.full:
                 for k in ("bass", "guitar", "piano"):
-                    final[k] = s[k]
-    final["_instrumental"] = instrumental
+                    final[k] = side_res["sw6"][k]
+        final["_instrumental"] = instrumental
+
+    if side_worker is None:
+        apply_side()
 
     if plan.full:
         # 4. Percusión y desglose de "otros" con MVSep Mega 53 ---------------
+        mfinal: dict[str, Path] = {}
         with stage("mega") if mode != "fast" else nullcontext():
             if mode != "fast":
                 mg = r.run_mega(instrumental, MEGA_STEMS_MAX)
             for key, name in MEGA_DIRECT.items():
-                final[key] = write(mdir / f"{key}.wav", _fit(mg[name], n))
+                mfinal[key] = write(mdir / f"{key}.wav", _fit(mg[name], n))
             # "percussion" en Mega es jerárquica: incluye pandereta y congas
             perc_total = _fit(mg["percussion"], n)
-            final["perc_other"] = write(mdir / "perc_other.wav",
-                                        perc_total - _fit(mg["tambourine"], n) - _fit(mg["congas"], n))
+            mfinal["perc_other"] = write(mdir / "perc_other.wav",
+                                         perc_total - _fit(mg["tambourine"], n) - _fit(mg["congas"], n))
             mg = None
-            # DrumSep recibe TODO lo que no es voz ni instrumento/percusión reconocidos
-            # (instrumental − bajo − guitarra − piano − pistas de Mega). Así no se pierde
-            # la batería aunque Mega no la reconozca (pasó en una canción real: bombo y
-            # caja acababan en "Efectos"). Lo que DrumSep no reconoce como batería queda
-            # en "Efectos y ambiente".
-            rest = _fit(read(instrumental), n)
-            for k, p in final.items():
-                if k not in VOCAL_KEYS and k != "_instrumental":
-                    rest = rest - _fit(read(p), n)
-            kit_in = write(work_dir / "kit_in.wav", rest)
-            del rest
+            del perc_total
+        if side_worker is not None:
+            join(side_worker)
+            side_res.update(side_worker.results)
+            for task in side_tasks:  # lo que la segunda GPU no terminó se hace aquí
+                if task["key"] not in side_res:
+                    side_res[task["key"]] = run_local(task)
+            apply_side()
+        final.update(mfinal)
+
+        # Con dos GPU, los instrumentos extra van en la segunda mientras esta divide la batería.
+        extras_worker = None
+        if plan.extras and gpu2 is not None:
+            extras_worker = _GpuWorker(gpu2, model_dir, work_dir, [{
+                "key": "extras", "kind": "extras", "input": str(instrumental),
+                "out_dir": str(work_dir / "extras"), "n": n}])
+            workers.append(extras_worker)
+
+        # DrumSep recibe TODO lo que no es voz ni instrumento/percusión reconocidos
+        # (instrumental − bajo − guitarra − piano − pistas de Mega). Así no se pierde
+        # la batería aunque Mega no la reconozca (pasó en una canción real: bombo y
+        # caja acababan en "Efectos"). Lo que DrumSep no reconoce como batería queda
+        # en "Efectos y ambiente".
+        rest = _fit(read(instrumental), n)
+        for k, p in final.items():
+            if k not in VOCAL_KEYS and k != "_instrumental":
+                rest = rest - _fit(read(p), n)
+        kit_in = write(work_dir / "kit_in.wav", rest)
+        del rest
 
         # 5. Piezas de la batería --------------------------------------------
         with stage("drumsep"):
@@ -712,16 +900,19 @@ def run_pipeline(
             acc += _fit(read(p), len(inst))
         final["fx"] = write(work_dir / "fx.wav", inst - acc)
         del inst, acc
+
+        if extras_worker is not None:
+            join(extras_worker)
+            if "extras" in extras_worker.results:
+                final.update(extras_worker.results["extras"])
+            else:
+                with stage("extras"):
+                    final.update(run_extras(r, instrumental, work_dir / "extras", n))
+            return final
     mg = None
 
     # 7. Instrumentos individuales extra (opcional) --------------------------
     if plan.extras:
         with stage("extras"):
-            xdir = work_dir / "extras"
-            xdir.mkdir(exist_ok=True)
-            res = r.run_mega(instrumental, list(EXTRAS), full=True)
-            for name in EXTRAS:
-                key = extra_key(name)
-                final[key] = write(xdir / f"{key}.wav", _fit(res[name], n))
-            del res
+            final.update(run_extras(r, instrumental, work_dir / "extras", n))
     return final

@@ -459,6 +459,98 @@ GROUPS = sp.GROUPS + [
 # ---------------------------------------------------------------------------
 # Worker
 # ---------------------------------------------------------------------------
+# Cuántas pistas se guardan a la vez (cada una: sumar, remuestrear, codificar).
+EXPORT_WORKERS = max(1, int(os.environ.get("STEM_EXPORT_WORKERS", "0")) or min(4, os.cpu_count() or 1))
+# Previsualizaciones MP3 por adelantado: "0" (por defecto) = solo si alguien pide escucharla.
+EAGER_PREVIEWS = os.environ.get("STEM_PREVIEWS", "0") == "1"
+
+
+def export_tracks(opts: "JobOptions", produced: dict, mix: Path, out: Path, job: dict,
+                  check_cancel=lambda: None, on_progress=lambda f: None) -> tuple[list[dict], float, float]:
+    """Guarda cada pista en el formato pedido y su forma de onda, varias a la vez.
+
+    Devuelve (pistas, ganancia aplicada, ganancia común). Mismo resultado que
+    guardarlas una a una: cada pista se calcula por separado.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    items = output_plan(opts, produced)
+    n = len(sp.read(mix))
+
+    def render(item) -> np.ndarray:
+        acc = None
+        for s_ in item["sources"]:
+            x = sp._fit(sp.read(produced[s_]), n)
+            acc = x if acc is None else acc + x
+        return acc
+
+    def peak_of(item) -> float:
+        check_cancel()
+        return float(np.abs(render(item)).max())
+
+    pool = ThreadPoolExecutor(max_workers=EXPORT_WORKERS)
+    try:
+        # Pico máximo entre todas las pistas (pueden superar 1.0 por cancelaciones de fase)
+        gmax = max([0.0, *pool.map(peak_of, items)]) or 1.0
+        # Ganancia COMÚN para formatos que no admiten > 0 dBFS: evita recortar sin alterar el balance.
+        common = min(1.0, 0.989 / gmax)
+        fmt = FORMATS[opts.format]
+        gain = 1.0 if fmt["subtype"] == "FLOAT" else common
+        done = {"n": 0}
+        lock = threading.Lock()
+
+        def save(it) -> dict:
+            check_cancel()
+            data = render(it)
+            name = it["name_en"] if opts.names == "en" else it["name_es"]
+            name = ascii_name(name) if opts.ascii_names else safe_name(name)
+            audio = data * gain
+            if opts.sample_rate != 44100:
+                import soxr
+                audio = soxr.resample(audio, 44100, opts.sample_rate, quality="VHQ").astype(np.float32)
+            if fmt["subtype"] != "FLOAT":
+                audio = np.clip(audio, -1.0, 1.0)
+            sf.write(str(out / f"{it['key']}.{fmt['ext']}"), audio, opts.sample_rate,
+                     format=fmt["format"], subtype=fmt["subtype"])
+            del audio
+            if EAGER_PREVIEWS:
+                make_preview(out, it["key"], fmt["ext"], common / gain)
+            vis = np.sqrt(np.clip(compute_peaks(data) / gmax, 0, 1))
+            (out / f"{it['key']}.json").write_text(json.dumps({"peaks": [round(float(x), 3) for x in vis]}))
+            rms = float(np.sqrt(np.mean(np.square(data)))) if data.size else 0.0
+            peak = float(np.abs(data).max()) if data.size else 0.0
+            with lock:
+                done["n"] += 1
+                on_progress(done["n"] / max(1, len(items)))
+            return {
+                "key": it["key"], "kind": it["kind"], "label": it["label"], "name": name, "hint": it["hint"],
+                "group": it["group"], "color": it["color"], "ext": fmt["ext"],
+                "silent": peak < 0.01 or rms < 0.0015, "rms_db": round(20 * np.log10(max(rms, 1e-9)), 1),
+            }
+
+        result = list(pool.map(save, items))  # en el orden de items
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+    return result, gain, common
+
+
+_preview_locks: dict[str, threading.Lock] = {}
+
+
+def make_preview(out: Path, key: str, ext: str, volume: float) -> Path:
+    """MP3 para escuchar una pista: se crea la primera vez que alguien lo pide."""
+    mp3 = out / f"{key}.mp3"
+    with _lock:
+        lk = _preview_locks.setdefault(str(mp3), threading.Lock())
+    with lk:
+        if not mp3.exists():
+            tmp = mp3.with_suffix(".part.mp3")
+            ffmpeg("-i", str(out / f"{key}.{ext}"), "-af", f"volume={volume:.6f}",
+                   "-c:a", "libmp3lame", "-b:a", PREVIEW_BITRATE, str(tmp))
+            tmp.replace(mp3)
+    return mp3
+
+
 def _is_disk_full(error: BaseException) -> bool:
     """Sin espacio o cuota llena. libsndfile lo dice solo como «System error»."""
     import errno
@@ -523,60 +615,17 @@ def process(job_id: str) -> None:
             plan=plan,
         )
 
-        # 3. Exportación en el formato pedido + preview MP3 + forma de onda
+        # 3. Exportación en el formato pedido + forma de onda (en paralelo)
         _set_stage(job_id, "finish", "running")
-        items = output_plan(opts, produced)
-        n = len(sp.read(mix))
-
-        def render(item) -> np.ndarray:
-            acc = None
-            for s_ in item["sources"]:
-                x = sp._fit(sp.read(produced[s_]), n)
-                acc = x if acc is None else acc + x
-            return acc
-
-        # Pico máximo entre todas las pistas (pueden superar 1.0 por cancelaciones de fase)
-        gmax = 0.0
-        for it in items:
-            _check_cancel(job_id)
-            gmax = max(gmax, float(np.abs(render(it)).max()))
-        gmax = gmax or 1.0
-        # Ganancia COMÚN para formatos que no admiten > 0 dBFS: evita recortar sin alterar el balance.
-        common = min(1.0, 0.989 / gmax)
+        result, gain, common = export_tracks(
+            opts, produced, mix, out, job,
+            check_cancel=lambda: _check_cancel(job_id),
+            on_progress=lambda f: _set_progress(job_id, "finish", f))
         fmt = FORMATS[opts.format]
-        gain = 1.0 if fmt["subtype"] == "FLOAT" else common
         song = safe_name(opts.title or Path(job["filename"]).stem)
         if opts.ascii_names:
             song = ascii_name(song)
 
-        result = []
-        for it in items:
-            _check_cancel(job_id)
-            data = render(it)
-            name = it["name_en"] if opts.names == "en" else it["name_es"]
-            name = ascii_name(name) if opts.ascii_names else safe_name(name)
-            audio = data * gain
-            if opts.sample_rate != 44100:
-                import soxr
-                audio = soxr.resample(audio, 44100, opts.sample_rate, quality="VHQ").astype(np.float32)
-            if fmt["subtype"] != "FLOAT":
-                audio = np.clip(audio, -1.0, 1.0)
-            sf.write(str(out / f"{it['key']}.{fmt['ext']}"), audio, opts.sample_rate,
-                     format=fmt["format"], subtype=fmt["subtype"])
-            del audio
-            prev = work / f"prev_{it['key']}.wav"
-            sf.write(str(prev), data * common, 44100, subtype="FLOAT")
-            ffmpeg("-i", str(prev), "-c:a", "libmp3lame", "-b:a", PREVIEW_BITRATE, str(out / f"{it['key']}.mp3"))
-            prev.unlink(missing_ok=True)
-            vis = np.sqrt(np.clip(compute_peaks(data) / gmax, 0, 1))
-            (out / f"{it['key']}.json").write_text(json.dumps({"peaks": [round(float(x), 3) for x in vis]}))
-            rms = float(np.sqrt(np.mean(np.square(data)))) if data.size else 0.0
-            peak = float(np.abs(data).max()) if data.size else 0.0
-            result.append({
-                "key": it["key"], "kind": it["kind"], "label": it["label"], "name": name, "hint": it["hint"],
-                "group": it["group"], "color": it["color"], "ext": fmt["ext"],
-                "silent": peak < 0.01 or rms < 0.0015, "rms_db": round(20 * np.log10(max(rms, 1e-9)), 1),
-            })
         # Nombres de archivo: numeración consecutiva entre las pistas que se entregan
         num = 0
         for r in result:
@@ -588,7 +637,8 @@ def process(job_id: str) -> None:
                 fname = f"{song} - {fname}"
             r["filename"] = f"{fname}.{fmt['ext']}"
         _set_stage(job_id, "finish", "done")
-        _update(job_id, status="done", ended_at=time.time(), stems=result, gain_db=round(20 * np.log10(gain), 2))
+        _update(job_id, status="done", ended_at=time.time(), stems=result, gain_db=round(20 * np.log10(gain), 2),
+                preview_gain=common / gain)
         shutil.rmtree(work, ignore_errors=True)
         log.info("Trabajo %s terminado en %.0f s", job_id, time.time() - job["started_at"])
     except JobCancelled:
@@ -856,6 +906,14 @@ def get_stem(job_id: str, name: str):
         raise HTTPException(404)
     key, ext = m.groups()
     path = jd / "stems" / f"{key}.{ext}"
+    if ext == "mp3" and not path.exists() and job.get("status") == "done":
+        # Previsualización bajo demanda (no se crean por adelantado: tiempo y espacio)
+        stem = next((s for s in job.get("stems", []) if s["key"] == key), None)
+        if stem and (jd / "stems" / f"{key}.{stem.get('ext', 'wav')}").exists():
+            try:
+                path = make_preview(jd / "stems", key, stem.get("ext", "wav"), float(job.get("preview_gain", 1.0)))
+            except Exception as e:
+                raise HTTPException(500, f"No se pudo preparar la previsualización: {e}")
     if not path.exists():
         raise HTTPException(404)
     if ext in ("wav", "flac"):

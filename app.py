@@ -63,6 +63,7 @@ log = logging.getLogger("app")
 TAGS = [
     {"name": "Información", "description": "Capacidades del servidor y catálogo de pistas y opciones."},
     {"name": "Trabajos", "description": "Crear, consultar, cancelar y borrar separaciones."},
+    {"name": "Análisis", "description": "Analizar qué suena en una canción para elegir pistas antes de separarla."},
     {"name": "Descargas", "description": "Pistas individuales, ZIP y manifiesto para importar en otra app."},
 ]
 app = FastAPI(
@@ -100,6 +101,7 @@ class JobOptions(BaseModel):
     stems: list[str] | None = Field(None, description="Pistas a generar (claves del catálogo). Vacío/null = todas las del modo")
     combined: list[str] = Field(default_factory=list, description="Pistas combinadas: vocals_all, drums_all, percussion_all, instrumental")
     extras: bool = Field(False, description="Añadir instrumentos individuales extra (violín, trompeta, guitarra acústica…). Más lento")
+    extras_list: list[str] | None = Field(None, description="Solo estos instrumentos extra (claves x_* o nombres de Mega). Implica extras")
     format: Literal["wav24", "wav16", "wav32f", "flac"] = "wav24"
     sample_rate: Literal[44100, 48000] = 44100
     names: Literal["es", "en"] = Field("es", description="Idioma de los nombres de archivo")
@@ -132,9 +134,18 @@ def normalize_options(raw: dict) -> JobOptions:
         o = JobOptions(**raw)
     except ValidationError as e:
         raise HTTPException(422, f"Opciones no válidas: {e.errors()[0].get('msg')} ({'.'.join(map(str, e.errors()[0].get('loc', [])))})")
-    allowed = sp.MODE_STEMS[o.mode]
+    allowed = sp.MODE_ALLOWED[o.mode]  # las derivadas (overhead/guitarra L-R) solo si se piden
+    if o.extras_list:
+        names = []
+        for x in o.extras_list:
+            name = sp.EXTRA_BY_KEY.get(x, x)
+            if name not in sp.EXTRAS:
+                raise HTTPException(422, f"Instrumento extra desconocido: {x}")
+            if name not in names:
+                names.append(name)
+        o.extras_list, o.extras = names, True
     if o.stems is None:
-        o.stems = list(allowed)
+        o.stems = list(sp.MODE_STEMS[o.mode])
     else:
         stems = []
         for k in o.stems:
@@ -164,6 +175,7 @@ _jobs: dict[str, dict] = {}
 _queue: "queue.Queue[str]" = queue.Queue()
 _pending: list[str] = []
 _cancel: set[str] = set()
+_gpu_lock = threading.Lock()  # separaciones y análisis, de uno en uno en la GPU
 JOB_ID_RE = re.compile(r"^[a-f0-9]{12}$")
 
 
@@ -374,6 +386,8 @@ def build_ltpkg(job: dict, jd: Path, out_path: Path) -> Path:
         kind = s.get("kind", "stem")
         if kind == "extra":
             return True
+        if s["key"] in sp.DERIVED:  # overhead/guitarra L-R: suenan doble con sus pistas de origen
+            return bool(set(sp.DERIVED[s["key"]][0]) & keys)
         if kind != "combined":
             return False
         src = set(sp.COMBINED.get(s["key"], ("", "", "", "", []))[4])
@@ -607,13 +621,14 @@ def process(job_id: str) -> None:
             _update(job_id, bpm=bpm)
 
         # 2. Separación (solo las etapas que hacen falta)
-        plan = sp.make_plan(opts.mode, set(opts.stems), set(opts.combined), opts.extras)
-        produced = sp.run_pipeline(
-            opts.mode, mix, work, MODELS,
-            lambda k, s: _set_stage(job_id, k, s),
-            lambda k, f: _set_progress(job_id, k, f),
-            plan=plan,
-        )
+        plan = sp.make_plan(opts.mode, set(opts.stems), set(opts.combined), opts.extras, opts.extras_list)
+        with _gpu_lock:  # un análisis y una separación no comparten la GPU a la vez
+            produced = sp.run_pipeline(
+                opts.mode, mix, work, MODELS,
+                lambda k, s: _set_stage(job_id, k, s),
+                lambda k, f: _set_progress(job_id, k, f),
+                plan=plan,
+            )
 
         # 3. Exportación en el formato pedido + forma de onda (en paralelo)
         _set_stage(job_id, "finish", "running")
@@ -761,9 +776,89 @@ def presets():
     return [{"key": k, **v} for k, v in PRESETS.items()]
 
 
+# ---------------------------------------------------------------------------
+# Análisis previo: qué suena en la canción, para elegir pistas antes de separar
+# ---------------------------------------------------------------------------
+ANALYSES = DATA / "analyses"
+_analyses: dict[str, dict] = {}
+
+
+async def _receive_upload(file: UploadFile, folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    ext = Path(file.filename or "audio").suffix.lower()[:8] or ".bin"
+    upload = folder / f"upload{ext}"
+    size = 0
+    with upload.open("wb") as f:
+        while chunk := await file.read(1 << 20):
+            size += len(chunk)
+            if size > MAX_UPLOAD_MB << 20:
+                f.close()
+                shutil.rmtree(folder, ignore_errors=True)
+                raise HTTPException(413, f"El archivo supera el límite de {MAX_UPLOAD_MB} MB")
+            f.write(chunk)
+    return upload
+
+
+def _save_analysis(meta: dict) -> None:
+    (ANALYSES / meta["id"] / "analysis.json").write_text(json.dumps(meta, ensure_ascii=False))
+
+
+def _run_analysis(aid: str) -> None:
+    meta = _analyses[aid]
+    ad = ANALYSES / aid
+    mix = ad / "mix.wav"
+    try:
+        ffmpeg("-i", str(ad / meta["upload_name"]), "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_f32le", str(mix))
+        meta["duration"] = probe_duration(mix)
+        audio = sp.read(mix)
+        mix.unlink(missing_ok=True)
+        excerpt = sp.analysis_excerpt(audio)
+        del audio
+
+        def progress(f: float) -> None:
+            meta["progress"] = round(float(f), 3)
+
+        with _gpu_lock:  # espera si hay una separación en marcha
+            meta.update(status="running", started_at=time.time())
+            levels = sp.analyze_levels(excerpt, MODELS, progress)
+        meta.update(status="done", progress=1.0, levels=levels,
+                    groups=sp.analysis_report(levels, meta["mode"]), ended_at=time.time())
+    except Exception as e:
+        log.error("Análisis %s falló:\n%s", aid, traceback.format_exc())
+        meta.update(status="error", error=_error_text(e), ended_at=time.time())
+    finally:
+        mix.unlink(missing_ok=True)
+        _save_analysis(meta)
+
+
+@api.post("/analyses", tags=["Análisis"],
+          summary="Subir una canción y analizar qué suena (para elegir pistas antes de separar)")
+async def create_analysis(
+    file: UploadFile = File(..., description="Audio: WAV, FLAC, MP3, M4A, OGG, AIFF…"),
+    mode: Literal["max", "fast"] = Form("max"),
+):
+    aid = uuid.uuid4().hex[:12]
+    upload = await _receive_upload(file, ANALYSES / aid)
+    meta = {"id": aid, "status": "queued", "progress": 0.0, "mode": mode, "filename": file.filename or "cancion",
+            "upload_name": upload.name, "created_at": time.time(), "error": None}
+    _analyses[aid] = meta
+    _save_analysis(meta)
+    threading.Thread(target=_run_analysis, args=(aid,), daemon=True, name=f"analysis-{aid}").start()
+    return {"id": aid, "status": "queued", "url": f"/api/v1/analyses/{aid}"}
+
+
+@api.get("/analyses/{aid}", tags=["Análisis"],
+         summary="Resultado: grupos (voces, batería…) con su pista completa y sus individuales, cuánto suenan y cuáles se sugieren")
+def get_analysis(aid: str):
+    if not JOB_ID_RE.match(aid) or aid not in _analyses:
+        raise HTTPException(404, "Análisis no encontrado")
+    return JSONResponse(_analyses[aid], headers={"Cache-Control": "no-store"})
+
+
 @api.post("/jobs", tags=["Trabajos"], summary="Subir una canción y empezar a separarla")
 async def create_job(
-    file: UploadFile = File(..., description="Audio: WAV, FLAC, MP3, M4A, OGG, AIFF…"),
+    file: UploadFile | None = File(None, description="Audio: WAV, FLAC, MP3, M4A, OGG, AIFF… (o analysis_id)"),
+    analysis_id: str | None = Form(None, description="Separar la canción de un análisis previo, sin volver a subirla"),
     options: str | None = Form(None, description="JSON con las opciones (ver JobOptions)"),
     preset: str | None = Form(None, description="Preset: recomendado, libretracks, karaoke, secuencias, todo"),
     mode: str | None = Form(None, description="Atajo de options.mode"),
@@ -784,24 +879,29 @@ async def create_job(
 
     job_id = uuid.uuid4().hex[:12]
     jd = JOBS / job_id
-    jd.mkdir(parents=True)
-    ext = Path(file.filename or "audio").suffix.lower()[:8] or ".bin"
-    upload = jd / f"upload{ext}"
-    size = 0
-    with upload.open("wb") as f:
-        while chunk := await file.read(1 << 20):
-            size += len(chunk)
-            if size > MAX_UPLOAD_MB << 20:
-                f.close()
-                shutil.rmtree(jd, ignore_errors=True)
-                raise HTTPException(413, f"El archivo supera el límite de {MAX_UPLOAD_MB} MB")
-            f.write(chunk)
+    if analysis_id:
+        meta = _analyses.get(analysis_id) if JOB_ID_RE.match(analysis_id) else None
+        if not meta:
+            raise HTTPException(404, "Análisis no encontrado")
+        src = ANALYSES / analysis_id / meta["upload_name"]
+        jd.mkdir(parents=True)
+        upload = jd / src.name
+        try:
+            os.link(src, upload)  # sin copiar: mismo archivo en disco
+        except OSError:
+            shutil.copy(src, upload)
+        filename = meta["filename"]
+    elif file is not None:
+        upload = await _receive_upload(file, jd)
+        filename = file.filename or "cancion"
+    else:
+        raise HTTPException(422, "Falta la canción (file) o el análisis (analysis_id)")
 
-    plan = sp.make_plan(opts.mode, set(opts.stems), set(opts.combined), opts.extras)
+    plan = sp.make_plan(opts.mode, set(opts.stems), set(opts.combined), opts.extras, opts.extras_list)
     job = {
         "id": job_id,
-        "filename": file.filename or "cancion",
-        "title": opts.title or Path(file.filename or "cancion").stem,
+        "filename": filename,
+        "title": opts.title or Path(filename).stem,
         "upload_name": upload.name,
         "mode": opts.mode,
         "options": opts.model_dump(),

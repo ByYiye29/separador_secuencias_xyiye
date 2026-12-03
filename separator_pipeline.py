@@ -96,6 +96,18 @@ STEMS = {
     "congas":         ("Congas y bongós", "percussion", "#e8590c"),
     "perc_other":     ("Otras percusiones", "percussion", "#f783ac"),
     "fx":             ("Efectos y ambiente", "fx", "#adb5bd"),
+    # Derivadas (solo si se piden): canales de otras pistas, en mono
+    "overhead_l":     ("Overhead L", "drums", "#91a7ff"),
+    "overhead_r":     ("Overhead R", "drums", "#91a7ff"),
+    "guitar_l":       ("Guitarra L", "instruments", "#ffc078"),
+    "guitar_r":       ("Guitarra R", "instruments", "#ffc078"),
+}
+
+# Pistas derivadas: clave -> (pistas de origen, canal). No entran en los presets:
+# solo se hacen si se eligen.
+DERIVED = {
+    "overhead_l": (("ride", "crash"), 0), "overhead_r": (("ride", "crash"), 1),
+    "guitar_l": (("guitar",), 0), "guitar_r": (("guitar",), 1),
 }
 
 # Aclaraciones que se muestran bajo el nombre de algunas pistas
@@ -105,9 +117,13 @@ HINTS = {
     "strings": "violín, viola, chelo, contrabajo",
     "brass": "trompeta, trombón, trompa, tuba",
     "woodwind": "flauta, saxo, clarinete, oboe…",
-    "perc_other": "shakers, cencerro, palmas, triángulo…",
+    "perc_other": "shakers, cencerro, palmas, güiro… (lo que no tiene modelo propio)",
     "fx": "FX, ruidos, ambiente y todo lo que no encaja en otra pista",
     "other": "sintes, cuerdas, vientos, percusión, FX…",
+    "overhead_l": "platos (ride + crash), canal izquierdo, en mono",
+    "overhead_r": "platos (ride + crash), canal derecho, en mono",
+    "guitar_l": "guitarras del lado izquierdo, en mono (útil si hay una guitarra a cada lado)",
+    "guitar_r": "guitarras del lado derecho, en mono (útil si hay una guitarra a cada lado)",
 }
 
 # Pistas del modelo Mega que se usan directamente: clave final -> nombre en Mega
@@ -133,13 +149,16 @@ LABELS_EN = {
     "kick": "Kick", "snare": "Snare", "toms": "Toms", "hihat": "Hi-Hat", "ride": "Ride", "crash": "Crash",
     "tambourine": "Tambourine", "congas": "Congas & Bongos", "perc_other": "Other Percussion",
     "fx": "FX & Ambience",
+    "overhead_l": "Overhead L", "overhead_r": "Overhead R", "guitar_l": "Guitar L", "guitar_r": "Guitar R",
 }
 
 # Qué pistas ofrece cada modo (en rápido las voces salen juntas)
 MODE_STEMS = {
-    "max": [k for k in STEMS if k not in ("vocals", "other")],
-    "fast": [k for k in STEMS if k not in ("lead_vocals", "backing_vocals", "other")],
+    "max": [k for k in STEMS if k not in ("vocals", "other") and k not in DERIVED],
+    "fast": [k for k in STEMS if k not in ("lead_vocals", "backing_vocals", "other") and k not in DERIVED],
 }
+# Lo que se puede pedir explícitamente en cada modo (incluye las derivadas)
+MODE_ALLOWED = {m: v + list(DERIVED) for m, v in MODE_STEMS.items()}
 
 # Pistas combinadas (suma exacta de otras pistas): clave -> (es, en, grupo, color, componentes)
 COMBINED = {
@@ -149,6 +168,7 @@ COMBINED = {
     "percussion_all": ("Percusión completa", "Percussion (all)", "combined", "#ffa8a8",
                        ["tambourine", "congas", "perc_other"]),
     "instrumental": ("Instrumental (sin voces)", "Instrumental", "combined", "#4dabf7", ["_instrumental"]),
+    "keys_all": ("Teclados (todos)", "Keys (all)", "combined", "#69db7c", ["piano", "synth", "organ"]),
 }
 
 # Instrumentos individuales extra de Mega (se solapan con las pistas principales)
@@ -295,15 +315,45 @@ class Plan:
     split_vocals: bool = True   # separar voz principal y coros (solo modo máximo)
     full: bool = True           # instrumentos, percusión, batería y efectos
     extras: bool = False        # instrumentos individuales extra (Mega 53 completo)
+    # Lo que sigue permite saltarse trabajo cuando se eligen pistas concretas.
+    # Por defecto (None/True) se hace todo, como siempre.
+    drums: bool = True          # batería pieza a pieza (DrumSep) y «Efectos y ambiente»
+    sw6: bool = True            # bajo, guitarra y piano (BS-Roformer-SW)
+    mega_stems: tuple | None = None    # pistas de Mega en modo máximo (None = todas las de siempre)
+    extras_names: tuple | None = None  # instrumentos extra elegidos (None = todos)
+    derived: tuple = ()                # pistas derivadas pedidas (overhead L/R, guitarra L/R)
 
 
 VOCAL_KEYS = {"vocals", "lead_vocals", "backing_vocals"}
+PERC_KEYS = {"tambourine", "congas", "perc_other"}
 
 
-def make_plan(mode: str, stems: set[str], combined: set[str], extras: bool) -> Plan:
+def make_plan(mode: str, stems: set[str], combined: set[str], extras: bool,
+              extras_names: list[str] | None = None) -> Plan:
+    """Etapas necesarias para las pistas pedidas.
+
+    Si se pide la batería por piezas o «Efectos y ambiente» se hace TODO lo de
+    siempre, porque esas pistas son «lo que sobra» al restar las demás y sin
+    ellas saldrían peor. Si no, se omite lo que no aporta a ninguna pista pedida
+    (las pistas que se calculan salen idénticas: los modelos no cambian).
+    """
     split = mode == "max" and bool({"lead_vocals", "backing_vocals"} & stems)
     full = bool(stems - VOCAL_KEYS) or bool(combined - {"vocals_all", "instrumental"})
-    return Plan(split_vocals=split, full=full, extras=extras)
+    drums = full and (bool((set(KIT) | {"fx", "overhead_l", "overhead_r"}) & stems) or "drums_all" in combined)
+    sw6 = full and (drums or bool({"bass", "guitar", "piano", "guitar_l", "guitar_r"} & stems)
+                    or "keys_all" in combined)
+    mega_stems = None
+    if mode == "max" and full and not drums:
+        names = {MEGA_DIRECT[k] for k in MEGA_DIRECT if k in stems}
+        if "keys_all" in combined:
+            names |= {MEGA_DIRECT["synth"], MEGA_DIRECT["organ"]}
+        if PERC_KEYS & stems or "percussion_all" in combined:
+            names |= {"percussion", "tambourine", "congas"}
+        mega_stems = tuple(sorted(names))
+    names_x = tuple(n for n in EXTRAS if n in set(extras_names)) if extras_names else None
+    return Plan(split_vocals=split, full=full, extras=extras, drums=drums, sw6=sw6,
+                mega_stems=mega_stems, extras_names=names_x,
+                derived=tuple(k for k in DERIVED if k in stems))
 
 
 def stages_for(mode: str, plan: Plan | None = None) -> list[Stage]:
@@ -318,10 +368,11 @@ def stages_for(mode: str, plan: Plan | None = None) -> list[Stage]:
         st.append(Stage("vocals", "Extrayendo voces (BS‑Roformer)"))
         if plan.split_vocals:
             st.append(Stage("karaoke", "Separando voz principal y coros (Mel‑Roformer)"))
-        if plan.full:
+        if plan.full and plan.sw6:
             st.append(Stage("sw6", "Separando bajo, guitarra y piano (BS‑Roformer‑SW)"))
+        if plan.full and (plan.mega_stems is None or plan.mega_stems):
             st.append(Stage("mega", "Separando percusión, pandereta, congas, sintes, cuerdas, metales y vientos (MVSep Mega 53)"))
-    if plan.full:
+    if plan.full and plan.drums:
         st.append(Stage("drumsep", "Dividiendo la batería: bombo, caja, toms, hi-hat, ride, crash (DrumSep)"))
     if plan.extras:
         st.append(Stage("extras", "Instrumentos individuales extra (MVSep Mega 53 completo)"))
@@ -604,6 +655,138 @@ class Runner:
 
 
 # ---------------------------------------------------------------------------
+# Análisis previo: qué suena en la canción (para elegir pistas antes de separar)
+# ---------------------------------------------------------------------------
+def analysis_excerpt(mix: np.ndarray, sr: int = 44100, pieces: int = 8, seconds: float = 8.0) -> np.ndarray:
+    """Fragmentos repartidos por toda la canción (n, 2). Canciones cortas: entera."""
+    n = len(mix)
+    seg = int(seconds * sr)
+    if n <= pieces * seg * 1.5:
+        return mix
+    lo, hi = int(n * 0.03), int(n * 0.97) - seg
+    starts = np.linspace(lo, hi, pieces).astype(int)
+    return np.concatenate([mix[s:s + seg] for s in starts])
+
+
+def analyze_levels(excerpt: np.ndarray, model_dir: Path, on_progress=None) -> dict[str, float]:
+    """Nivel (RMS, dB relativos a la mezcla) de cada pista de MVSep Mega 53 y de
+    las pistas finales que se derivan (platos, otras percusiones, efectos)."""
+    m = _get_mega(model_dir, full=True)
+    with _autocast():
+        res = m.separate(excerpt.T.copy(), overlap=1, chunk_seconds=MEGA_CHUNK, on_progress=on_progress)
+    if not CACHE_MODELS:
+        _MEGA.clear()
+    _free_memory()
+    mix_rms = float(np.sqrt(np.mean(np.square(excerpt)))) or 1e-9
+
+    def db(x: np.ndarray) -> float:
+        return round(20 * np.log10(max(float(np.sqrt(np.mean(np.square(x)))), 1e-9) / mix_rms), 1)
+
+    out = {name: db(x) for name, x in res.items()}
+    # Derivadas: platos = batería − piezas; otras percusiones = percusión − pandereta − congas;
+    # efectos = mezcla − todo lo reconocido.
+    if {"drums", "kick", "snare", "toms", "hh"} <= set(res):
+        out["_cymbals"] = db(res["drums"] - res["kick"] - res["snare"] - res["toms"] - res["hh"])
+    if {"percussion", "tambourine", "congas"} <= set(res):
+        out["_perc_other"] = db(res["percussion"] - res["tambourine"] - res["congas"])
+    # (sin «keys», «strings» ni «wind»: en Mega son sumas de otras pistas y contarían doble)
+    main = [k for k in ("vocal", "bass", "guitar", "piano", "synth", "organ", "bowed_strings",
+                        "brass", "woodwind", "drums", "percussion") if k in res]
+    if main:
+        out["_fx"] = db(excerpt.T - sum(res[k] for k in main))
+    if "vocal" in res:
+        out["_instrumental"] = db(excerpt.T - res["vocal"])
+    del res
+    return out
+
+
+# Pista final -> nivel del análisis que la representa
+ANALYSIS_SOURCE = {
+    "lead_vocals": "lead-vocal", "backing_vocals": "back-vocal", "vocals": "vocal",
+    "bass": "bass", "guitar": "guitar", "piano": "piano", "synth": "synth", "organ": "organ",
+    "strings": "bowed_strings", "brass": "brass", "woodwind": "woodwind",
+    "kick": "kick", "snare": "snare", "toms": "toms", "hihat": "hh", "ride": "_cymbals", "crash": "_cymbals",
+    "tambourine": "tambourine", "congas": "congas", "perc_other": "_perc_other", "fx": "_fx",
+    "overhead_l": "_cymbals", "overhead_r": "_cymbals", "guitar_l": "guitar", "guitar_r": "guitar",
+}
+
+
+def presence(db_rel: float | None) -> tuple[str, bool]:
+    """(nivel en palabras, ¿sugerida?) a partir de dB relativos a la mezcla."""
+    if db_rel is None:
+        return "?", True
+    if db_rel >= -15:
+        return "fuerte", True
+    if db_rel >= -25:
+        return "medio", True
+    if db_rel >= -35:
+        return "poco", True
+    return "casi nada", False
+
+
+# Grupos para elegir: pista del grupo completo (o None) e individuales.
+# Las claves "x_*" son instrumentos extra de Mega (se solapan con las principales).
+CHOICE_GROUPS = [
+    ("voces", "Voces", "vocals_all", ["lead_vocals", "backing_vocals"]),
+    ("bateria", "Batería", "drums_all", ["kick", "snare", "toms", "hihat", "ride", "crash", "overhead_l", "overhead_r"]),
+    ("percusion", "Percusión", "percussion_all", ["tambourine", "congas", "x_triangle", "x_bells", "x_wind_chimes",
+                                                  "x_timpani", "x_glockenspiel", "x_marimba", "perc_other"]),
+    ("bajo", "Bajo", "bass", ["x_double_bass"]),
+    ("guitarras", "Guitarras", "guitar", ["x_electric_guitar", "x_acoustic_guitar", "guitar_l", "guitar_r"]),
+    ("teclados", "Teclados", "keys_all", ["piano", "synth", "organ", "x_digital_piano", "x_harpsichord", "x_accordion"]),
+    ("cuerdas", "Cuerdas", "strings", ["x_violin", "x_viola", "x_cello", "x_harp"]),
+    # El saxo va con los metales, como se agrupa en la música (en la pista «Vientos» completa
+    # del modelo cuenta como viento: por eso se ofrece suelto aquí).
+    ("metales", "Metales", "brass", ["x_trumpet", "x_trombone", "x_saxophone", "x_french_horn", "x_tuba"]),
+    ("vientos", "Vientos", "woodwind", ["x_flute", "x_clarinet", "x_oboe", "x_bassoon", "x_harmonica"]),
+    ("otros", "Otros instrumentos", None, ["x_banjo", "x_mandolin", "x_ukulele", "x_sitar", "x_dobro"]),
+    ("efectos", "Efectos y ambiente", "fx", []),
+    ("instrumental", "Instrumental (sin voces)", "instrumental", []),
+]
+# Nivel del análisis para las pistas combinadas
+COMBINED_SOURCE = {"vocals_all": "vocal", "drums_all": "drums", "percussion_all": "percussion",
+                   "keys_all": "keys", "instrumental": "_instrumental"}
+
+
+def _choice(key: str, levels: dict[str, float], suggest: bool) -> dict:
+    if key.startswith("x_"):
+        name = EXTRA_BY_KEY[key]
+        label, kind, lvl = EXTRAS[name][0], "extra", levels.get(name)
+        hint = ("instrumento individual; en la pista «Vientos» completa, no en «Metales»" if name == "saxophone"
+                else "instrumento individual (también suena en su grupo)")
+    elif key in COMBINED:
+        label, kind, lvl = COMBINED[key][0], "combined", levels.get(COMBINED_SOURCE.get(key, ""))
+        hint = "una sola pista con todo el grupo"
+    else:
+        label, kind, lvl = STEMS[key][0], "stem", levels.get(ANALYSIS_SOURCE.get(key, ""))
+        hint = HINTS.get(key, "")
+    word, present = presence(lvl)
+    return {"key": key, "kind": kind, "label": label, "hint": hint, "level_db": lvl, "level": word,
+            "suggested": bool(suggest and present)}
+
+
+def analysis_report(levels: dict[str, float], mode: str = "max") -> list[dict]:
+    """Grupos para elegir pistas: cada uno con su pista completa (si la hay) y sus
+    individuales. Sugeridas por defecto: las individuales principales que suenan
+    (como el preset de siempre); los grupos completos y los extras, desmarcados."""
+    allowed = set(MODE_ALLOWED[mode]) | set(COMBINED)
+    groups = []
+    for gkey, glabel, gtrack, children in CHOICE_GROUPS:
+        if mode == "fast" and gkey == "voces":
+            gtrack, children = "vocals", []
+        # Grupo completo marcado si es una pista principal (bajo, guitarra, cuerdas…, como en
+        # el preset de siempre); los grupos que son suma de piezas (voces, batería…), no.
+        whole = _choice(gtrack, levels, gtrack in STEMS) if gtrack and gtrack in allowed else None
+        items = [_choice(k, levels, not k.startswith("x_") and k not in DERIVED)
+                 for k in children if k.startswith("x_") or k in allowed]
+        lvl = whole["level_db"] if whole else max([i["level_db"] for i in items if i["level_db"] is not None],
+                                                   default=None)
+        groups.append({"key": gkey, "label": glabel, "level_db": lvl, "level": presence(lvl)[0],
+                       "whole": whole, "items": items})
+    return groups
+
+
+# ---------------------------------------------------------------------------
 # Segunda GPU (Kaggle «T4 x2»): etapas independientes en otro proceso
 # ---------------------------------------------------------------------------
 def _second_gpu() -> str | None:
@@ -721,12 +904,27 @@ class _GpuWorker:
         self._log.close()
 
 
-def run_extras(r: "Runner", instrumental: Path, xdir: Path, n: int) -> dict[str, Path]:
-    """Instrumentos individuales extra con Mega 53 completo -> {clave: ruta}."""
+def add_derived(final: dict[str, Path], keys, work_dir: Path) -> None:
+    """Overhead L/R (platos) y guitarra L/R: un canal de la suma de sus pistas, en mono."""
+    for key in keys:
+        sources, channel = DERIVED[key]
+        parts = [read(final[k]) for k in sources if k in final]
+        if not parts:
+            continue
+        n = max(len(p) for p in parts)
+        total = sum(_fit(p, n) for p in parts)
+        final[key] = write(work_dir / f"{key}.wav", total[:, channel:channel + 1])
+
+
+def run_extras(r: "Runner", instrumental: Path, xdir: Path, n: int,
+               names: list[str] | tuple | None = None) -> dict[str, Path]:
+    """Instrumentos individuales extra con Mega 53 completo -> {clave: ruta}.
+    `names`: solo esos (Mega calcula únicamente sus pistas: mucho más rápido)."""
     xdir.mkdir(exist_ok=True)
-    res = r.run_mega(instrumental, list(EXTRAS), full=True)
+    names = [x for x in EXTRAS if not names or x in set(names)]
+    res = r.run_mega(instrumental, names, full=True)
     out = {}
-    for name in EXTRAS:
+    for name in names:
         key = extra_key(name)
         out[key] = write(xdir / f"{key}.wav", _fit(res[name], n))
     del res
@@ -779,8 +977,10 @@ def run_pipeline(
         return _Ctx()
 
     try:
-        return _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, plan,
-                           r, stage, final, workers, gpu2)
+        out = _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, plan,
+                          r, stage, final, workers, gpu2)
+        add_derived(out, plan.derived, work_dir)
+        return out
     finally:
         for w in workers:  # cancelación o error: no dejar el segundo proceso vivo
             w.kill()
@@ -854,7 +1054,7 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
         if plan.split_vocals and not silent:
             side_tasks.append({"key": "karaoke", "kind": "model", "model": M_KARAOKE,
                                "input": str(vocals), "out_sub": "karaoke"})
-        if plan.full:
+        if plan.full and plan.sw6:
             side_tasks.append({"key": "sw6", "kind": "model", "model": M_SW6,
                                "input": str(instrumental), "out_sub": "sw6"})
         if gpu2 is not None and plan.full and side_tasks:
@@ -874,7 +1074,7 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
                     final["backing_vocals"] = side_res["karaoke"]["instrumental"]
             else:
                 final["vocals"] = vocals
-            if plan.full:
+            if plan.full and plan.sw6:
                 for k in ("bass", "guitar", "piano"):
                     final[k] = side_res["sw6"][k]
         final["_instrumental"] = instrumental
@@ -882,20 +1082,27 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
     if side_worker is None:
         apply_side()
 
+    if side_worker is not None and not plan.full:
+        join(side_worker)  # (no ocurre hoy: sin «full» no hay segunda GPU)
+
     if plan.full:
         # 4. Percusión y desglose de "otros" con MVSep Mega 53 ---------------
         mfinal: dict[str, Path] = {}
-        with stage("mega") if mode != "fast" else nullcontext():
-            if mode != "fast":
-                mg = r.run_mega(instrumental, MEGA_STEMS_MAX)
-            for key, name in MEGA_DIRECT.items():
-                mfinal[key] = write(mdir / f"{key}.wav", _fit(mg[name], n))
-            # "percussion" en Mega es jerárquica: incluye pandereta y congas
-            perc_total = _fit(mg["percussion"], n)
-            mfinal["perc_other"] = write(mdir / "perc_other.wav",
-                                         perc_total - _fit(mg["tambourine"], n) - _fit(mg["congas"], n))
-            mg = None
-            del perc_total
+        mega_names = list(MEGA_STEMS_MAX if plan.mega_stems is None else plan.mega_stems)
+        if mode == "fast" or mega_names:
+            with stage("mega") if mode != "fast" else nullcontext():
+                if mode != "fast":
+                    mg = r.run_mega(instrumental, mega_names)
+                for key, name in MEGA_DIRECT.items():
+                    if name in mg:
+                        mfinal[key] = write(mdir / f"{key}.wav", _fit(mg[name], n))
+                # "percussion" en Mega es jerárquica: incluye pandereta y congas
+                if {"percussion", "tambourine", "congas"} <= set(mg):
+                    perc_total = _fit(mg["percussion"], n)
+                    mfinal["perc_other"] = write(mdir / "perc_other.wav",
+                                                 perc_total - _fit(mg["tambourine"], n) - _fit(mg["congas"], n))
+                    del perc_total
+                mg = None
         if side_worker is not None:
             join(side_worker)
             side_res.update(side_worker.results)
@@ -905,57 +1112,59 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
             apply_side()
         final.update(mfinal)
 
-        # Con dos GPU, los instrumentos extra van en la segunda mientras esta divide la batería.
-        extras_worker = None
-        if plan.extras and gpu2 is not None:
-            extras_worker = _GpuWorker(gpu2, model_dir, work_dir, [{
-                "key": "extras", "kind": "extras", "input": str(instrumental),
-                "out_dir": str(work_dir / "extras"), "n": n}])
-            workers.append(extras_worker)
+        if plan.drums:
+            # Con dos GPU, los instrumentos extra van en la segunda mientras esta divide la batería.
+            extras_worker = None
+            if plan.extras and gpu2 is not None:
+                extras_worker = _GpuWorker(gpu2, model_dir, work_dir, [{
+                    "key": "extras", "kind": "extras", "input": str(instrumental),
+                    "out_dir": str(work_dir / "extras"), "n": n,
+                    "names": list(plan.extras_names) if plan.extras_names else None}])
+                workers.append(extras_worker)
 
-        # DrumSep recibe TODO lo que no es voz ni instrumento/percusión reconocidos
-        # (instrumental − bajo − guitarra − piano − pistas de Mega). Así no se pierde
-        # la batería aunque Mega no la reconozca (pasó en una canción real: bombo y
-        # caja acababan en "Efectos"). Lo que DrumSep no reconoce como batería queda
-        # en "Efectos y ambiente".
-        rest = _fit(read(instrumental), n)
-        for k, p in final.items():
-            if k not in VOCAL_KEYS and k != "_instrumental":
-                rest = rest - _fit(read(p), n)
-        kit_in = write(work_dir / "kit_in.wav", rest)
-        del rest
+            # DrumSep recibe TODO lo que no es voz ni instrumento/percusión reconocidos
+            # (instrumental − bajo − guitarra − piano − pistas de Mega). Así no se pierde
+            # la batería aunque Mega no la reconozca (pasó en una canción real: bombo y
+            # caja acababan en "Efectos"). Lo que DrumSep no reconoce como batería queda
+            # en "Efectos y ambiente".
+            rest = _fit(read(instrumental), n)
+            for k, p in final.items():
+                if k not in VOCAL_KEYS and k != "_instrumental":
+                    rest = rest - _fit(read(p), n)
+            kit_in = write(work_dir / "kit_in.wav", rest)
+            del rest
 
-        # 5. Piezas de la batería --------------------------------------------
-        with stage("drumsep"):
-            s = r.run_model(M_DRUMSEP, kit_in, "drumsep")
-            for k in KIT:
-                if k in s:
-                    final[k] = s[k]
-            if "cymbals" in s and "ride" not in s:
-                final["crash"] = s["cymbals"]
+            # 5. Piezas de la batería ----------------------------------------
+            with stage("drumsep"):
+                s = r.run_model(M_DRUMSEP, kit_in, "drumsep")
+                for k in KIT:
+                    if k in s:
+                        final[k] = s[k]
+                if "cymbals" in s and "ride" not in s:
+                    final["crash"] = s["cymbals"]
 
-        # 6. Efectos y ambiente = lo que ninguna pista explica ----------------
-        inst = read(instrumental)
-        acc = np.zeros_like(inst)
-        for k, p in final.items():
-            if k in VOCAL_KEYS or k == "_instrumental":
-                continue
-            acc += _fit(read(p), len(inst))
-        final["fx"] = write(work_dir / "fx.wav", inst - acc)
-        del inst, acc
+            # 6. Efectos y ambiente = lo que ninguna pista explica ------------
+            inst = read(instrumental)
+            acc = np.zeros_like(inst)
+            for k, p in final.items():
+                if k in VOCAL_KEYS or k == "_instrumental":
+                    continue
+                acc += _fit(read(p), len(inst))
+            final["fx"] = write(work_dir / "fx.wav", inst - acc)
+            del inst, acc
 
-        if extras_worker is not None:
-            join(extras_worker)
-            if "extras" in extras_worker.results:
-                final.update(extras_worker.results["extras"])
-            else:
-                with stage("extras"):
-                    final.update(run_extras(r, instrumental, work_dir / "extras", n))
-            return final
+            if extras_worker is not None:
+                join(extras_worker)
+                if "extras" in extras_worker.results:
+                    final.update(extras_worker.results["extras"])
+                else:
+                    with stage("extras"):
+                        final.update(run_extras(r, instrumental, work_dir / "extras", n, plan.extras_names))
+                return final
     mg = None
 
     # 7. Instrumentos individuales extra (opcional) --------------------------
     if plan.extras:
         with stage("extras"):
-            final.update(run_extras(r, instrumental, work_dir / "extras", n))
+            final.update(run_extras(r, instrumental, work_dir / "extras", n, plan.extras_names))
     return final

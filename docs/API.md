@@ -25,14 +25,16 @@ curl -OJ http://localhost:8000/api/v1/jobs/a1b2c3d4e5f6/zip
 |---|---|---|
 | GET | `/info` | Versión, dispositivo (CPU/GPU), precisión, límites, catálogo de pistas, combinadas, extras, formatos, frecuencias, valores por defecto y presets |
 | GET | `/presets` | Solo los presets |
-| POST | `/jobs` | Multipart: `file` (obligatorio), `preset`, `options` (JSON) y `mode` (atajo). Devuelve `{id, status, url}` |
+| POST | `/analyses` | Multipart: `file` y `mode` (`max`/`fast`). Analiza qué suena (fragmentos repartidos por la canción, ~1 min de audio con MVSep Mega 53). Devuelve `{id, status, url}` |
+| GET | `/analyses/{id}` | `status`, `progress`, `duration` y `groups[]`: cada grupo (voces, batería, percusión, bajo, guitarras, teclados, cuerdas, metales, vientos, otros, efectos, instrumental) con `whole` (la pista del grupo completo, o `null`) e `items[]` (individuales). Cada pista: `key`, `kind` (`stem`/`combined`/`extra`), `label`, `level` (`fuerte`/`medio`/`poco`/`casi nada`), `level_db` y `suggested` |
+| POST | `/jobs` | Multipart: `file` **o** `analysis_id` (separa la canción ya subida para el análisis, sin volver a subirla), `preset`, `options` (JSON) y `mode` (atajo). Devuelve `{id, status, url}` |
 | GET | `/jobs` | Lista de trabajos, del más reciente al más antiguo. `?status=queued\|running\|done\|error\|canceled`, `?limit=` |
 | GET | `/jobs/{id}` | Trabajo completo: `status`, `progress` (0–1), `queue_position`, `stages[]`, `stems[]` con sus URLs, `zip_url` y `manifest_url` |
 | POST | `/jobs/{id}/cancel` | Cancela un trabajo en cola (al instante) o en proceso (en pocos segundos) |
 | DELETE | `/jobs/{id}` | Borra el trabajo y sus archivos. Devuelve 409 si sigue en proceso |
 | GET | `/jobs/{id}/manifest` | Pistas exportadas (sin las vacías, salvo con `include_silent`): `name`, `file`, `url`, `kind`, `group`, `color`, `rms_db` |
 | GET | `/jobs/{id}/stems/{clave}.{wav\|flac}` | Descarga una pista con su nombre final |
-| GET | `/jobs/{id}/stems/{clave}.mp3` | Vista previa en MP3 |
+| GET | `/jobs/{id}/stems/{clave}.mp3` | Vista previa en MP3. Se crea la primera vez que se pide (no al separar); `STEM_PREVIEWS=1` las crea todas al terminar |
 | GET | `/jobs/{id}/stems/{clave}.json` | Forma de onda (`{"peaks": [0..1]}`) |
 | GET | `/jobs/{id}/zip` | Todas las pistas en un ZIP. Se genera al pedirlo y no ocupa espacio en disco |
 | GET | `/jobs/{id}/libretracks.ltpkg` | Paquete de canción de LibreTracks: al abrirlo, la canción entra en el setlist de la sesión abierta (ver [LIBRETRACKS.md](LIBRETRACKS.md)) |
@@ -44,8 +46,9 @@ curl -OJ http://localhost:8000/api/v1/jobs/a1b2c3d4e5f6/zip
 |---|---|---|---|
 | `mode` | `max`, `fast` | `max` | `max`: modelos especializados, con voz principal y coros por separado. `fast`: una pasada de MVSep Mega 53, con las voces juntas |
 | `stems` | lista de claves | `null` (todas las del modo) | Pistas a generar. `[]` = ninguna (útil si solo quieres combinadas) |
-| `combined` | `vocals_all`, `drums_all`, `percussion_all`, `instrumental` | `[]` | Sumas exactas de varias pistas |
+| `combined` | `vocals_all`, `drums_all`, `percussion_all`, `keys_all`, `instrumental` | `[]` | Sumas exactas de varias pistas |
 | `extras` | bool | `false` | Instrumentos individuales extra (34 del modelo Mega; solo se exportan los que suenan) |
+| `extras_list` | lista de claves `x_*` | `null` | Solo esos instrumentos extra (implica `extras`). Mucho más rápido que todos |
 | `format` | `wav24`, `wav16`, `wav32f`, `flac` | `wav24` | `wav32f` no ajusta la ganancia; los demás aplican la misma ganancia a todas las pistas si alguna supera 0 dBFS |
 | `sample_rate` | `44100`, `48000` | `44100` | El remuestreo usa soxr VHQ |
 | `names` | `es`, `en` | `es` | Idioma de los nombres de archivo |
@@ -57,13 +60,15 @@ curl -OJ http://localhost:8000/api/v1/jobs/a1b2c3d4e5f6/zip
 
 Primero se aplica el `preset` y después `options` sobrescribe cada campo que indiques.
 
+**Solo se calcula lo necesario para las pistas pedidas.** Sin voz principal/coros no se ejecuta el modelo karaoke; sin batería por piezas ni «Efectos» no se ejecuta DrumSep y MVSep Mega solo calcula las pistas pedidas; los extras, solo los de `extras_list`. Si se piden piezas de batería o `fx` se hace todo lo de siempre, porque esas pistas son «lo que sobra» al restar las demás. Las pistas calculadas salen idénticas a las de una separación completa.
+
 ### Claves de pista
 
 | Grupo | Claves |
 |---|---|
 | Voces | `lead_vocals`, `backing_vocals` (modo max) · `vocals` (modo fast) |
-| Instrumentos | `bass`, `guitar`, `piano`, `synth`, `organ`, `strings`, `brass`, `woodwind` |
-| Batería | `kick`, `snare`, `toms`, `hihat`, `ride`, `crash` |
+| Instrumentos | `bass`, `guitar`, `piano`, `synth`, `organ`, `strings`, `brass`, `woodwind` · `guitar_l`, `guitar_r` (guitarras de cada lado, en mono; solo si se piden) |
+| Batería | `kick`, `snare`, `toms`, `hihat`, `ride`, `crash` · `overhead_l`, `overhead_r` (platos, un canal en mono; solo si se piden) |
 | Percusión | `tambourine`, `congas`, `perc_other` |
 | Efectos | `fx` |
 | Extras | `x_violin`, `x_trumpet`, `x_acoustic_guitar`, … (lista completa en `/info` → `extras`) |

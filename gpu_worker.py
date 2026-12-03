@@ -50,7 +50,8 @@ def main() -> int:
                 res = runner.run_model(task["model"], Path(task["input"]), task["out_sub"])
                 files = {k: str(v) for k, v in res.items()}
             elif task["kind"] == "extras":
-                files = sp.run_extras(runner, Path(task["input"]), Path(task["out_dir"]), int(task["n"]))
+                files = sp.run_extras(runner, Path(task["input"]), Path(task["out_dir"]), int(task["n"]),
+                                      task.get("names"))
                 files = {k: str(v) for k, v in files.items()}
             else:
                 raise ValueError(f"tarea desconocida: {task['kind']}")

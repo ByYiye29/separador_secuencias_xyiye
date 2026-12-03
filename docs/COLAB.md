@@ -16,7 +16,7 @@ Google Colab presta una **GPU gratuita**. Con ella el separador trabaja en **má
 
 ## Cuaderno experimental (Kaggle con dos GPU)
 
-[`colab/Separador_Experimental.ipynb`](../colab/Separador_Experimental.ipynb) es igual que el normal, pero en Kaggle con **GPU T4 x2** usa las dos GPU a la vez (más rápido) y separa la voz con dos modelos gemelos promediados (algo más limpia, sin tardar más). Si la segunda GPU falla o se cuelga, su trabajo se repite en la primera. Ábrelo en Kaggle con [este enlace](https://kaggle.com/kernels/welcome?src=https://github.com/ByYiye29/separador_secuencias_xyiye/blob/main/colab/Separador_Experimental.ipynb). El cuaderno normal no cambia.
+[`colab/Separador_Experimental.ipynb`](../colab/Separador_Experimental.ipynb) es igual que el normal, pero en Kaggle con **GPU T4 x2** usa las dos GPU a la vez (más rápido) y separa la voz con dos modelos gemelos promediados (algo más limpia, sin tardar más). Además, en el paso 5 **analiza la canción y te deja elegir las pistas** (cada grupo completo o por piezas: batería con overhead L/R, percusión con pandereta, congas, triángulo…, metales con trompeta, trombón, saxo…, guitarras L/R) y solo separa lo marcado. Si la segunda GPU falla o se cuelga, su trabajo se repite en la primera. Ábrelo en Kaggle con [este enlace](https://kaggle.com/kernels/welcome?src=https://github.com/ByYiye29/separador_secuencias_xyiye/blob/main/colab/Separador_Experimental.ipynb). El cuaderno normal no cambia.
 
 ## Bueno saber
 

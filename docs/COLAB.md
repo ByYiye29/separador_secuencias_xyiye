@@ -14,6 +14,10 @@ Google Colab presta una **GPU gratuita**. Con ella el separador trabaja en **má
 
 **Por qué así y no con un enlace:** las normas de Colab gratis restringen "conectarse a proxies remotos" y "usar una interfaz web en lugar del cuaderno", y Google cierra esas sesiones sin avisar. El enlace para que LibreTracks se conecte solo (paso 6) funciona en Kaggle o en Colab con unidades de pago.
 
+## Cuaderno experimental (Kaggle con dos GPU)
+
+[`colab/Separador_Experimental.ipynb`](../colab/Separador_Experimental.ipynb) es igual que el normal, pero en Kaggle con **GPU T4 x2** usa las dos GPU a la vez (más rápido) y separa la voz con dos modelos gemelos promediados (algo más limpia, sin tardar más). Si la segunda GPU falla o se cuelga, su trabajo se repite en la primera. Ábrelo en Kaggle con [este enlace](https://kaggle.com/kernels/welcome?src=https://github.com/ByYiye29/separador_secuencias_xyiye/blob/main/colab/Separador_Experimental.ipynb). El cuaderno normal no cambia.
+
 ## Bueno saber
 
 - **El enlace cambia en cada sesión.** Cada vez que ejecutes el cuaderno, copia el enlace nuevo y pégalo en LibreTracks. Si la sesión terminó, LibreTracks lo avisa al abrir la ventana.

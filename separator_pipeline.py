@@ -41,6 +41,11 @@ log = logging.getLogger("pipeline")
 # Modelos
 # ---------------------------------------------------------------------------
 M_VOCALS = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+# Su modelo «gemelo» (mismo autor y arquitectura, otro punto del entrenamiento).
+# En las mediciones de audio-separator (40 canciones de MUSDB18) es el único que
+# mejora al anterior: +0.06 dB de mediana, mejor en 33 de 40. Con dos GPU se
+# ejecutan los dos a la vez y se promedian (ensemble): misma duración.
+M_VOCALS_2 = "model_bs_roformer_ep_368_sdr_12.9628.ckpt"
 M_KARAOKE = "mel_band_roformer_karaoke_aufr33_viperx_sdr_10.1956.ckpt"
 M_SW6 = "BS-Roformer-SW.ckpt"
 M_DEMUCS_6S = "htdemucs_6s.yaml"
@@ -617,6 +622,15 @@ def _second_gpu() -> str | None:
     return _visible_gpus()[1]
 
 
+def _vocals_ensemble(gpu2: str | None) -> bool:
+    """STEM_VOCALS_ENSEMBLE: "0" (por defecto), "auto" (solo si hay segunda GPU: no
+    cuesta tiempo) o "1" (siempre; con una GPU tarda más)."""
+    mode = os.environ.get("STEM_VOCALS_ENSEMBLE", "0").lower()
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    return mode == "auto" and gpu2 is not None
+
+
 def _visible_gpus() -> list[str]:
     vis = os.environ.get("CUDA_VISIBLE_DEVICES")
     if vis:
@@ -637,6 +651,9 @@ class _GpuWorker:
         self.failed: str | None = None
         self.started: set[str] = set()
         self._eof = False
+        self._last_event = time.monotonic()
+        # Si el segundo proceso pasa este tiempo sin dar señales, se da por colgado.
+        self._timeout = float(os.environ.get("STEM_WORKER_TIMEOUT", "600"))
         self._events: "queue.Queue[dict | None]" = queue.Queue()
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": gpu, "STEM_MULTI_GPU": "0", "PYTHONUNBUFFERED": "1"}
         spec = json.dumps({"model_dir": str(model_dir), "work_dir": str(work_dir), "tasks": tasks})
@@ -668,6 +685,7 @@ class _GpuWorker:
                 # antes de que wait() lo busque.
                 self._eof = True
                 break
+            self._last_event = time.monotonic()
             if "start" in ev:
                 self.started.add(ev["start"])
                 on_stage(ev["start"], "running")
@@ -682,6 +700,11 @@ class _GpuWorker:
 
     def wait(self, on_stage, on_progress) -> None:
         while self.pump(on_stage, on_progress):
+            if time.monotonic() - self._last_event > self._timeout:
+                # Colgado: se detiene y lo que no terminó se repite en la GPU principal.
+                self.failed = f"sin respuesta durante {self._timeout:.0f} s"
+                self.proc.kill()
+                break
             time.sleep(0.2)
         self.proc.wait()
         self._log.close()
@@ -794,9 +817,29 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
                 for k in ("bass", "guitar", "piano"):
                     final[k] = write(mdir / f"{k}.wav", _fit(mg[k], n))
     else:
+        ensemble = _vocals_ensemble(gpu2)
+        vocals_worker = None
+        if ensemble and gpu2 is not None:
+            vocals_worker = _GpuWorker(gpu2, model_dir, work_dir, [{
+                "key": "vocals2", "kind": "model", "model": M_VOCALS_2,
+                "input": str(input_wav), "out_sub": "vocals2"}])
+            workers.append(vocals_worker)
         with stage("vocals"):
             s = r.run_model(M_VOCALS, input_wav, "vocals")
             vocals, instrumental = s["vocals"], s["instrumental"]
+            if ensemble:
+                v2 = None
+                if vocals_worker is not None:
+                    join(vocals_worker)
+                    v2 = vocals_worker.results.get("vocals2", {}).get("vocals")
+                if v2 is None:  # sin segunda GPU (o falló): aquí mismo
+                    v2 = r.run_model(M_VOCALS_2, input_wav, "vocals2")["vocals"]
+                mix = read(input_wav)
+                avg = (_fit(read(vocals), len(mix)) + _fit(read(v2), len(mix))) * 0.5
+                vocals = write(work_dir / "vocals_ens.wav", avg)
+                # Instrumental exacto: mezcla − voz promediada (las dos pistas suman la mezcla)
+                instrumental = write(work_dir / "instrumental_ens.wav", mix - avg)
+                del mix, avg
         if plan.split_vocals:
             v = read(vocals)
             silent = float(np.sqrt(np.mean(v ** 2))) < 10 ** (-55 / 20)

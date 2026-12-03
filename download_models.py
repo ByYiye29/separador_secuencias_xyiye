@@ -14,7 +14,8 @@ import separator_pipeline as sp
 MODELS = Path(os.environ.get("STEM_MODEL_DIR") or Path(__file__).resolve().parent / "models")
 MODELS.mkdir(parents=True, exist_ok=True)
 
-for m in (sp.M_VOCALS, sp.M_KARAOKE, sp.M_SW6, sp.M_DRUMSEP):
+extra = (sp.M_VOCALS_2,) if os.environ.get("STEM_VOCALS_ENSEMBLE", "0").lower() not in ("0", "false", "no", "off") else ()
+for m in (sp.M_VOCALS, *extra, sp.M_KARAOKE, sp.M_SW6, sp.M_DRUMSEP):
     print(f"→ {m}")
     s = Separator(log_level=logging.WARNING, model_file_dir=str(MODELS), output_dir=str(MODELS / "_tmp"))
     s.load_model(model_filename=m)

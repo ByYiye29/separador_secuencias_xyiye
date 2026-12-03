@@ -204,6 +204,8 @@ docker run -p 8000:8000 -v $PWD/models:/app/models -v $PWD/data:/app/data stem-s
 | `STEM_BF16` | `auto` | En CPU usa bf16 si el procesador lo acelera (Intel con AVX512‑BF16/AMX). `0` lo desactiva y `1` lo fuerza |
 | `STEM_CACHE_MODELS` | `auto` (con ≥ 12 GB de RAM) | Mantiene los modelos cargados entre canciones. Usa unos 6 GB de RAM y ahorra la recarga |
 | `STEM_MULTI_GPU` | `0` (desactivado) | `auto`: con 2 o más GPU NVIDIA (p. ej. Kaggle «T4 x2») usa la segunda a la vez: voz principal/coros y bajo/guitarra/piano mientras Mega corre en la primera, e instrumentos extra mientras se divide la batería. Mismo resultado, bit a bit. `0` lo desactiva |
+| `STEM_VOCALS_ENSEMBLE` | `0` | Voz separada con dos modelos gemelos (BS‑Roformer ep_317 y ep_368) y promediada. `auto`: solo si hay segunda GPU (no cuesta tiempo); `1`: siempre (con una GPU tarda más) |
+| `STEM_WORKER_TIMEOUT` | `600` | Segundos sin señales tras los que el proceso de la segunda GPU se da por colgado: se detiene y su trabajo se repite en la principal |
 | `STEM_PREVIEW_BITRATE` | `192k` | Calidad del MP3 que se escucha en la web |
 | `STEM_API_TOKEN` | (vacío) | Si se define, la API exige `Authorization: Bearer <token>`. Úsalo si el separador es accesible desde la red |
 | `STEM_CORS_ORIGINS` | orígenes de Tauri y `localhost:1420` | Qué apps web/escritorio pueden llamar a la API. `*` = cualquiera |

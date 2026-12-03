@@ -883,6 +883,14 @@ async def create_job(
         meta = _analyses.get(analysis_id) if JOB_ID_RE.match(analysis_id) else None
         if not meta:
             raise HTTPException(404, "Análisis no encontrado")
+        # Doble clic: la misma canción con las mismas pistas, ya en cola o separándose,
+        # no se separa dos veces; se devuelve la que ya está en marcha.
+        wanted = opts.model_dump()
+        with _lock:
+            same = next((j for j in _jobs.values() if j.get("analysis_id") == analysis_id
+                         and j["status"] in ("queued", "running") and j.get("options") == wanted), None)
+        if same:
+            return {"id": same["id"], "status": same["status"], "url": f"/api/v1/jobs/{same['id']}", "duplicate": True}
         src = ANALYSES / analysis_id / meta["upload_name"]
         jd.mkdir(parents=True)
         upload = jd / src.name
@@ -903,6 +911,7 @@ async def create_job(
         "filename": filename,
         "title": opts.title or Path(filename).stem,
         "upload_name": upload.name,
+        "analysis_id": analysis_id,
         "mode": opts.mode,
         "options": opts.model_dump(),
         "preset": preset,

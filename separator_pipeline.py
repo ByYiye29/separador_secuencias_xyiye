@@ -604,10 +604,10 @@ class Runner:
 def _second_gpu() -> str | None:
     """Identificador de la GPU para el segundo proceso, o None si no hay que usarlo.
 
-    STEM_MULTI_GPU: "auto" (por defecto: si hay 2 o más GPU NVIDIA), "0" para
-    desactivarlo, "force" para usarlo siempre (pruebas: en CPU corre en CPU).
+    STEM_MULTI_GPU: "0" (por defecto: desactivado, hasta probarlo en GPU reales),
+    "auto" (si hay 2 o más GPU NVIDIA), "force" para usarlo siempre (pruebas: en CPU corre en CPU).
     """
-    mode = os.environ.get("STEM_MULTI_GPU", "auto").lower()
+    mode = os.environ.get("STEM_MULTI_GPU", "0").lower()
     if mode in ("0", "false", "no", "off"):
         return None
     if mode == "force":

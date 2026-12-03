@@ -459,6 +459,33 @@ GROUPS = sp.GROUPS + [
 # ---------------------------------------------------------------------------
 # Worker
 # ---------------------------------------------------------------------------
+def _is_disk_full(error: BaseException) -> bool:
+    """Sin espacio o cuota llena. libsndfile lo dice solo como «System error»."""
+    import errno
+    for e in (error, error.__cause__, error.__context__):
+        if isinstance(e, OSError) and e.errno in (errno.ENOSPC, errno.EDQUOT):
+            return True
+    text = str(error)
+    if "No space left" in text or "Disk quota" in text:
+        return True
+    # libsndfile (directo o envuelto por audio-separator) solo dice «System error»
+    return "System error" in text
+
+
+def _error_text(error: BaseException) -> str:
+    if _is_disk_full(error):
+        try:
+            free = shutil.disk_usage(DATA).free / 1024 ** 3
+            where = f" (quedan {free:.1f} GB libres en {DATA})"
+        except OSError:
+            where = ""
+        return ("No se pudieron guardar las pistas: se acabó el espacio en disco" + where + ". "
+                "En Kaggle, la carpeta /kaggle/working solo admite unos 20 GB: usa el cuaderno más reciente, "
+                "que trabaja en el disco grande, o borra separaciones antiguas. "
+                f"(Detalle: {type(error).__name__}: {error})")
+    return f"{type(error).__name__}: {error}"
+
+
 def process(job_id: str) -> None:
     job = _jobs[job_id]
     if job["status"] == "canceled":
@@ -578,7 +605,15 @@ def process(job_id: str) -> None:
             for s in job["stages"]:
                 if s["status"] == "running":
                     s["status"] = "error"
-        _update(job_id, status="error", error=f"{type(e).__name__}: {e}", ended_at=time.time())
+        _update(job_id, status="error", error=_error_text(e), ended_at=time.time())
+        # Los archivos intermedios (varios GB en una canción larga) no se dejan: si no,
+        # cada intento fallido llena más el disco. El registro de la segunda GPU se guarda.
+        try:
+            if (work / "gpu_worker.log").exists():
+                shutil.move(str(work / "gpu_worker.log"), str(jd / "gpu_worker.log"))
+        except OSError:
+            pass
+        shutil.rmtree(work, ignore_errors=True)
     finally:
         _cancel.discard(job_id)
 

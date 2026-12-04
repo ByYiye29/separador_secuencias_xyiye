@@ -21,4 +21,17 @@ for m in (sp.M_VOCALS, *extra, sp.M_KARAOKE, sp.M_SW6, sp.M_DRUMSEP):
     s.load_model(model_filename=m)
 print(f"→ {sp.MEGA_CKPT} (1.4 GB)")
 sp.ensure_mega(MODELS)
+
+# Tempo, compás, tono y partes (notebook «Estructura»): HTDemucs 6 para las pistas que
+# espera All-In-One, Beat This! (pulsos y tiempos 1) y All-In-One (partes).
+if os.environ.get("STEM_STRUCTURE", "0").lower() in ("1", "true", "yes", "on"):
+    print(f"→ {sp.M_DEMUCS_6S}")
+    s = Separator(log_level=logging.WARNING, model_file_dir=str(MODELS), output_dir=str(MODELS / "_tmp"))
+    s.load_model(model_filename=sp.M_DEMUCS_6S)
+    print("→ Beat This! (final0)")
+    from beat_this.inference import load_checkpoint
+    load_checkpoint("final0")
+    print("→ All-In-One (harmonix-all, 8 modelos)")
+    from allin1_infer.models.loaders import load_ensemble_model
+    load_ensemble_model("harmonix-all", device="cpu")
 print("Modelos listos en", MODELS)

@@ -52,6 +52,8 @@ CORS_ORIGINS = [o.strip() for o in os.environ.get("STEM_CORS_ORIGINS", _DEFAULT_
 
 DEVICE = sp.device_name()
 # Permitir que "Enviar a LibreTracks" abra el paquete en este equipo (solo para peticiones locales)
+# Tempo, compás, tono y partes de la canción en el paquete (notebook «Estructura»).
+STRUCTURE_DEFAULT = os.environ.get("STEM_STRUCTURE", "0").lower() in ("1", "true", "yes", "on")
 OPEN_ENABLED = os.environ.get("STEM_OPEN_LIBRETRACKS", "1") not in ("0", "false", "no")
 
 for d in (JOBS, MODELS):
@@ -110,6 +112,8 @@ class JobOptions(BaseModel):
     song_prefix: bool = Field(True, description="Anteponer el nombre de la canción: 'Canción - 03 Bajo'")
     include_silent: bool = Field(False, description="Incluir en ZIP/manifiesto las pistas casi vacías")
     title: str | None = Field(None, description="Nombre de la canción (por defecto, el del archivo)")
+    structure: bool | None = Field(None, description="Analizar tempo (siguiendo al baterista), compás, tono y partes "
+                                   "para el paquete de LibreTracks. null = según STEM_STRUCTURE")
 
 
 PRESETS = {
@@ -144,6 +148,8 @@ def normalize_options(raw: dict) -> JobOptions:
             if name not in names:
                 names.append(name)
         o.extras_list, o.extras = names, True
+    if o.structure is None:
+        o.structure = STRUCTURE_DEFAULT
     if o.stems is None:
         o.stems = list(sp.MODE_STEMS[o.mode])
     else:
@@ -364,6 +370,28 @@ LT_GROUP_NAMES = {
 }
 
 
+def structure_manifest(st: dict | None, tag: str) -> dict:
+    """Tempo, compás, tono y partes en los campos del SongPackageManifest de LibreTracks.
+
+    Las marcas van desde el inicio de la canción (el cero del paquete); al importar,
+    LibreTracks las coloca donde entra la canción en la sesión."""
+    if not st or st.get("error") or not st.get("tempo_markers"):
+        return {}
+    out = {
+        "baseBpm": float(st["tempo_markers"][0]["bpm"]),
+        "baseTimeSignature": st["signature_markers"][0]["signature"],
+        "tempoMarkers": [{"id": f"sep_{tag}_tempo_{i}", "startSeconds": m["start"], "bpm": m["bpm"]}
+                         for i, m in enumerate(st["tempo_markers"])],
+        "timeSignatureMarkers": [{"id": f"sep_{tag}_sig_{i}", "startSeconds": m["start"], "signature": m["signature"]}
+                                 for i, m in enumerate(st["signature_markers"])],
+        "sectionMarkers": [dict(m, id=f"sep_{tag}_section_{i}") for i, m in enumerate(st.get("section_markers", []))],
+    }
+    if st.get("key"):
+        out["regionKey"] = st["key"]
+        out["regionKeyChanges"] = [dict(c, id=f"sep_{tag}_key_{i}") for i, c in enumerate(st.get("key_changes", []))]
+    return out
+
+
 def build_ltpkg(job: dict, jd: Path, out_path: Path) -> Path:
     """Paquete de canción de LibreTracks (.ltpkg) con el audio dentro.
 
@@ -434,6 +462,7 @@ def build_ltpkg(job: dict, jd: Path, out_path: Path) -> Path:
         "clips": clips,
         "bundledAudio": True,
     }
+    manifest.update(structure_manifest(job.get("structure"), tag))
     tmp = out_path.with_suffix(".tmp")
     with zipfile.ZipFile(tmp, "w", allowZip64=True) as z:
         z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=1),
@@ -592,6 +621,26 @@ def _error_text(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+def _plan(opts: "JobOptions") -> sp.Plan:
+    plan = sp.make_plan(opts.mode, set(opts.stems), set(opts.combined), opts.extras, opts.extras_list)
+    plan.structure = bool(opts.structure)
+    return plan
+
+
+def _load_structure(job_id: str, work: Path) -> None:
+    """Guarda en el trabajo el tempo, compás, tono y partes (o por qué no se pudo)."""
+    path = work / "structure.json"
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError) as e:
+        data = {"error": f"sin resultado del análisis ({e})"}
+    if data.get("error"):
+        log.warning("Trabajo %s sin tempo ni partes: %s", job_id, data["error"])
+        _update(job_id, structure={"error": data["error"]})
+        return
+    _update(job_id, structure=data, bpm=data.get("base_bpm"))
+
+
 def process(job_id: str) -> None:
     job = _jobs[job_id]
     if job["status"] == "canceled":
@@ -621,7 +670,7 @@ def process(job_id: str) -> None:
             _update(job_id, bpm=bpm)
 
         # 2. Separación (solo las etapas que hacen falta)
-        plan = sp.make_plan(opts.mode, set(opts.stems), set(opts.combined), opts.extras, opts.extras_list)
+        plan = _plan(opts)
         with _gpu_lock:  # un análisis y una separación no comparten la GPU a la vez
             produced = sp.run_pipeline(
                 opts.mode, mix, work, MODELS,
@@ -629,6 +678,9 @@ def process(job_id: str) -> None:
                 lambda k, f: _set_progress(job_id, k, f),
                 plan=plan,
             )
+
+        if plan.structure:
+            _load_structure(job_id, work)
 
         # 3. Exportación en el formato pedido + forma de onda (en paralelo)
         _set_stage(job_id, "finish", "running")
@@ -733,6 +785,18 @@ def _public(job: dict) -> dict:
         s["wav_url"] = s["download_url"]  # compatibilidad
         s["preview_url"] = f"{base}/stems/{k}.mp3"
         s["peaks_url"] = f"{base}/stems/{k}.json"
+    if isinstance(out.get("structure"), dict) and not out["structure"].get("error"):
+        st = out["structure"]
+        out["structure"] = {
+            "base_bpm": st.get("base_bpm"), "base_signature": st.get("base_signature"),
+            "key": st.get("key"), "tempo_markers": len(st.get("tempo_markers", [])),
+            # compases distintos del principal (2/4, 3/4… sueltos); la anacrusa no cuenta
+            "signature_changes": sum(1 for m in st.get("signature_markers", [])[1:]
+                                     if m["signature"] != st.get("base_signature")),
+            "key_changes": [c.get("key") for c in st.get("key_changes", [])],
+            "sections": [{"name": m["name"], "start": m["startSeconds"]} for m in st.get("section_markers", [])],
+            "url": f"{base}/structure",
+        }
     if job["status"] == "done":
         out["zip_url"] = f"{base}/zip"
         out["manifest_url"] = f"{base}/manifest"
@@ -905,7 +969,7 @@ async def create_job(
     else:
         raise HTTPException(422, "Falta la canción (file) o el análisis (analysis_id)")
 
-    plan = sp.make_plan(opts.mode, set(opts.stems), set(opts.combined), opts.extras, opts.extras_list)
+    plan = _plan(opts)
     job = {
         "id": job_id,
         "filename": filename,
@@ -1030,6 +1094,18 @@ def get_stem(job_id: str, name: str):
         return FileResponse(path, media_type=f"audio/{ext}", filename=fname)
     media = {"mp3": "audio/mpeg", "json": "application/json"}[ext]
     return FileResponse(path, media_type=media)
+
+
+@api.get("/jobs/{job_id}/structure", tags=["Descargas"],
+         summary="Tempo, compás, tono y partes de la canción (si el trabajo los analizó)")
+def job_structure(job_id: str):
+    _, job = _done_job(job_id)
+    st = job.get("structure")
+    if not st:
+        raise HTTPException(404, "Este trabajo no analizó tempo ni partes (opción structure)")
+    if st.get("error"):
+        raise HTTPException(409, f"El análisis de tempo y partes falló: {st['error']}")
+    return st
 
 
 @api.get("/jobs/{job_id}/manifest", tags=["Descargas"], summary="Manifiesto para importar las pistas en otra app")

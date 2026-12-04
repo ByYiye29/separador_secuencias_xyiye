@@ -322,6 +322,7 @@ class Plan:
     mega_stems: tuple | None = None    # pistas de Mega en modo máximo (None = todas las de siempre)
     extras_names: tuple | None = None  # instrumentos extra elegidos (None = todos)
     derived: tuple = ()                # pistas derivadas pedidas (overhead L/R, guitarra L/R)
+    structure: bool = False            # tempo, compás, tono y partes para LibreTracks (structure.py)
 
 
 VOCAL_KEYS = {"vocals", "lead_vocals", "backing_vocals"}
@@ -376,6 +377,8 @@ def stages_for(mode: str, plan: Plan | None = None) -> list[Stage]:
         st.append(Stage("drumsep", "Dividiendo la batería: bombo, caja, toms, hi-hat, ride, crash (DrumSep)"))
     if plan.extras:
         st.append(Stage("extras", "Instrumentos individuales extra (MVSep Mega 53 completo)"))
+    if plan.structure:
+        st.append(Stage("structure", "Analizando tempo, compás, tono y partes de la canción (Beat This! + All-In-One)"))
     st.append(Stage("finish", "Exportando pistas, previsualizaciones y formas de onda"))
     return st
 
@@ -931,6 +934,40 @@ def run_extras(r: "Runner", instrumental: Path, xdir: Path, n: int,
     return out
 
 
+def run_structure(r: "Runner", input_wav: Path, work_dir: Path, progress) -> None:
+    """Tempo, compás, tono y partes -> work_dir/structure.json (lo lee app.py).
+
+    All-In-One se entrenó con las 4 pistas de HTDemucs (voz, batería, bajo y resto):
+    se calculan aparte (~30 s en GPU) para que las partes salgan como en su
+    entrenamiento, sean cuales sean las pistas que se pidieron. Si algo falla, la
+    separación sigue valiendo: se guarda el error en vez del análisis."""
+    import json
+
+    import structure
+
+    out = work_dir / "structure.json"
+    try:
+        s = r.run_model(M_DEMUCS_6S, input_wav, "structure_demucs")
+        n = len(read(input_wav))
+        sdir = work_dir / "structure_stems"
+        sdir.mkdir(exist_ok=True)
+        four = {k: write(sdir / f"{k}.wav", _fit(read(s[k]), n)) for k in ("vocals", "drums", "bass")}
+        four["other"] = write(sdir / "other.wav", sum(_fit(read(p), n) for k, p in s.items()
+                                                      if k not in ("vocals", "drums", "bass")))
+        progress(0.3)
+        device = "cuda" if DEVICE_KIND == "cuda" else "cpu"
+        result = structure.analyze(input_wav, four, work_dir / "structure", n / 44100, device,
+                                   on_progress=lambda f: progress(0.3 + 0.7 * f))
+        out.write_text(json.dumps(result, ensure_ascii=False))
+    except Exception as e:  # JobCancelled también es Exception: se deja pasar
+        if type(e).__name__ == "JobCancelled":
+            raise
+        log.error("El análisis de tempo y partes falló: %s", e, exc_info=True)
+        out.write_text(json.dumps({"error": f"{type(e).__name__}: {e}"}, ensure_ascii=False))
+    finally:
+        _free_memory()
+
+
 # ---------------------------------------------------------------------------
 # Pipeline
 # ---------------------------------------------------------------------------
@@ -980,6 +1017,9 @@ def run_pipeline(
         out = _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, plan,
                           r, stage, final, workers, gpu2)
         add_derived(out, plan.derived, work_dir)
+        if plan.structure:
+            with stage("structure"):
+                run_structure(r, input_wav, work_dir, progress)
         return out
     finally:
         for w in workers:  # cancelación o error: no dejar el segundo proceso vivo

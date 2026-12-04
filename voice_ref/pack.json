@@ -1,0 +1,13 @@
+{
+  "_": "Referencia de la voz guía de LibreTracks (resources/voices/<idioma>/cues) para clonarla con F5-TTS, como scripts/voice-guide/clone-cues.py. target_lufs: mediana de las guías de cada idioma (conform-cue.mjs).",
+  "es": {
+    "ref": ["key_change_up", "key_change_down", "build", "ease_down"],
+    "ref_text": "Sube tono. Baja tono. Subir intensidad. Bajar intensidad.",
+    "target_lufs": -14.9
+  },
+  "en": {
+    "ref": ["key_change_up", "key_change_down", "slowly_build", "get_ready"],
+    "ref_text": "Key change up. Key change down. Slowly build. Get ready.",
+    "target_lufs": -18.7
+  }
+}

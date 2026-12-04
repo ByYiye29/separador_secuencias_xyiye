@@ -15,6 +15,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import traceback
@@ -55,6 +56,9 @@ DEVICE = sp.device_name()
 # Tempo, compás, tono y partes de la canción en el paquete (notebook «Estructura»).
 STRUCTURE_DEFAULT = os.environ.get("STEM_STRUCTURE", "0").lower() in ("1", "true", "yes", "on")
 OPEN_ENABLED = os.environ.get("STEM_OPEN_LIBRETRACKS", "1") not in ("0", "false", "no")
+# Anuncios de la voz guía con IA (cuaderno «Voz IA»): F5-TTS en su propio Python.
+VOICE_CUES = os.environ.get("STEM_VOICE_CUES", "0").lower() in ("1", "true", "yes", "on")
+VOICE_PYTHON = os.environ.get("STEM_VOICE_PYTHON") or sys.executable
 
 for d in (JOBS, MODELS):
     d.mkdir(parents=True, exist_ok=True)
@@ -815,6 +819,8 @@ def info(request: Request):
         "device": DEVICE, "precision": sp.precision_name(), "cache_models": sp.CACHE_MODELS,
         "limits": {"max_upload_mb": MAX_UPLOAD_MB, "keep_days": KEEP_DAYS},
         "auth_required": bool(API_TOKEN),
+        # Anuncios IA de la voz guía de LibreTracks (POST /api/v1/voice-cues)
+        "voice_cues": {"enabled": VOICE_CUES, "languages": ["es", "en"], "max_chars": 80},
         "modes": [
             {"key": "max", "label": "Máxima calidad", "stems": sp.MODE_STEMS["max"],
              "description": "Modelos especializados por parte; separa voz principal y coros."},
@@ -909,6 +915,83 @@ async def create_analysis(
     _save_analysis(meta)
     threading.Thread(target=_run_analysis, args=(aid,), daemon=True, name=f"analysis-{aid}").start()
     return {"id": aid, "status": "queued", "url": f"/api/v1/analyses/{aid}"}
+
+
+# ---------------------------------------------------------------------------
+# Anuncios IA de la voz guía de LibreTracks
+# ---------------------------------------------------------------------------
+VOICES = DATA / "voice-cues"
+_voice: dict[str, dict] = {}
+
+
+def _run_voice(vid: str) -> None:
+    meta = _voice[vid]
+    out = VOICES / f"{vid}.wav"
+    try:
+        with _gpu_lock:  # espera si hay una separación en marcha
+            meta.update(status="running", started_at=time.time(), stage="Preparando")
+            proc = subprocess.Popen([VOICE_PYTHON, str(BASE / "voice_cues.py"), meta["text"], meta["lang"], str(out)],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(BASE),
+                                    env={**os.environ, "PYTHONUNBUFFERED": "1"})
+            tail: list[str] = []
+            for line in proc.stdout:
+                line = line.strip()
+                if not line.startswith("{"):
+                    tail = (tail + [line])[-20:]
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if "progress" in ev:
+                    meta.update(progress=round(float(ev["progress"]), 3), stage=ev.get("stage", meta.get("stage")))
+                if "result" in ev:
+                    meta["result"] = ev["result"]
+                if "error" in ev:
+                    meta["error"] = ev["error"]
+            proc.wait(timeout=60)
+        if proc.returncode != 0 or not out.exists():
+            raise RuntimeError(meta.get("error") or ("\n".join(tail[-5:]) or f"código {proc.returncode}"))
+        meta.update(status="done", progress=1.0, stage="Listo", error=None, ended_at=time.time())
+        log.info("Anuncio IA %s («%s») listo en %.0f s", vid, meta["text"], time.time() - meta["started_at"])
+    except Exception as e:
+        log.error("Anuncio IA %s falló: %s", vid, e)
+        meta.update(status="error", error=str(e)[:500], ended_at=time.time())
+
+
+@api.post("/voice-cues", tags=["Anuncios IA"],
+          summary="Crear un anuncio de la voz guía de LibreTracks (misma voz, tono y volumen) a partir de un texto")
+def create_voice_cue(text: str = Form(..., description="Lo que dice el anuncio, p. ej. «Todos arriba»"),
+                     lang: Literal["es", "en"] = Form("es")):
+    if not VOICE_CUES:
+        raise HTTPException(404, "Este separador no crea anuncios con IA: abre el cuaderno «Separador_Voz_IA» "
+                                 "en Kaggle o Colab y conecta LibreTracks con su enlace.")
+    clean = " ".join(text.split())
+    if not clean or len(clean) > 80:
+        raise HTTPException(422, "Escribe el anuncio (hasta 80 caracteres)")
+    VOICES.mkdir(parents=True, exist_ok=True)
+    vid = uuid.uuid4().hex[:12]
+    _voice[vid] = {"id": vid, "text": clean, "lang": lang, "status": "queued", "progress": 0.0,
+                   "stage": "En cola", "created_at": time.time(), "error": None}
+    threading.Thread(target=_run_voice, args=(vid,), daemon=True, name=f"voice-{vid}").start()
+    return {"id": vid, "status": "queued", "url": f"/api/v1/voice-cues/{vid}"}
+
+
+@api.get("/voice-cues/{vid}", tags=["Anuncios IA"], summary="Estado del anuncio (y la URL del WAV al terminar)")
+def get_voice_cue(vid: str):
+    if not JOB_ID_RE.match(vid) or vid not in _voice:
+        raise HTTPException(404, "Anuncio no encontrado")
+    meta = dict(_voice[vid])
+    if meta["status"] == "done":
+        meta["audio_url"] = f"/api/v1/voice-cues/{vid}/audio.wav"
+    return JSONResponse(meta, headers={"Cache-Control": "no-store"})
+
+
+@api.get("/voice-cues/{vid}/audio.wav", tags=["Anuncios IA"], summary="El anuncio en WAV (formato de las guías de LibreTracks)")
+def voice_cue_audio(vid: str):
+    if not JOB_ID_RE.match(vid) or _voice.get(vid, {}).get("status") != "done":
+        raise HTTPException(404, "El anuncio no existe o no ha terminado")
+    return FileResponse(VOICES / f"{vid}.wav", media_type="audio/wav", filename=f"{vid}.wav")
 
 
 @api.get("/analyses/{aid}", tags=["Análisis"],

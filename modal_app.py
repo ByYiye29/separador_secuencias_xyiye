@@ -11,8 +11,11 @@ Instalación (una vez, desde tu computadora; lo hace modal/instalar.sh):
 
 En LibreTracks se pega `https://<tu-enlace>.modal.run/?token=<clave>`.
 
-GPU: A10G por defecto (≈2–3 veces una T4 de Kaggle). Para otra, al desplegar:
-    SEPARADOR_GPU=A100 python3 -m modal deploy modal_app.py
+GPU: H100 por defecto (la más rápida que vale la pena aquí: ≈6–8 veces una T4 de Kaggle, con
+80 GB para tener todos los modelos cargados a la vez), con 8 núcleos y 32 GB para las partes que
+no son de GPU (audio, análisis, exportar). Para otra, al desplegar:
+    SEPARADOR_GPU=A10G bash modal/instalar.sh    # más barata por hora, ~3 veces más lenta
+    SEPARADOR_GPU=B200 bash modal/instalar.sh    # aún más nueva; aquí apenas gana, cuesta más
 Solo se paga mientras la GPU está encendida: se apaga sola tras unos minutos sin uso.
 """
 from __future__ import annotations
@@ -25,7 +28,9 @@ from pathlib import Path
 import modal
 
 HERE = Path(__file__).resolve().parent
-GPU = os.environ.get("SEPARADOR_GPU", "A10G")
+GPU = os.environ.get("SEPARADOR_GPU", "H100")
+# Con una GPU de 80 GB caben todos los modelos a la vez: no se recargan entre etapas.
+BIG_GPU = GPU.upper().startswith(("H100", "H200", "B200", "A100-80"))
 # Minutos encendida sin peticiones antes de apagarse (se paga mientras está encendida).
 # LibreTracks la apaga en cuanto termina de descargar; esto es solo el respaldo (si se cierra antes).
 IDLE_MINUTES = int(os.environ.get("SEPARADOR_MINUTOS_ENCENDIDA", "2"))
@@ -45,7 +50,7 @@ ENV = {
     "STEM_VOICE_PYTHON": "/opt/f5env/bin/python",
     "STEM_CORS_ORIGINS": "*",                   # LibreTracks (protegido por la clave)
     "STEM_OPEN_LIBRETRACKS": "0",
-    "STEM_CACHE_MODELS": "0",
+    "STEM_CACHE_MODELS": "1" if BIG_GPU else "0",
     "STEM_MULTI_GPU": "0",
     # Voz de dos modelos gemelos promediada, como el cuaderno completo en Kaggle (allí va en la
     # segunda GPU; aquí añade 1–2 min con una sola). "0" para ir más rápido.
@@ -92,6 +97,8 @@ def descargar():
     gpu=GPU,
     volumes={"/models": models},
     secrets=[modal.Secret.from_name("separador")],
+    cpu=8.0,
+    memory=32768,
     timeout=3600,
     scaledown_window=IDLE_MINUTES * 60,
     # Una sola máquina: los trabajos viven en su memoria y LibreTracks pregunta por ellos.

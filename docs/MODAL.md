@@ -2,9 +2,9 @@
 
 [Modal](https://modal.com) pone el separador en una GPU que **solo se paga mientras trabaja** (por segundos), **sin cola, sin pestañas abiertas y con un enlace fijo**: lo pegas una vez en LibreTracks y siempre funciona. Hace lo mismo que el cuaderno completo de Kaggle (`Separador_Voz_IA`): separa en pistas (con la voz de dos modelos promediada), analiza tempo, compás, tono y partes, y crea los anuncios IA de la voz guía.
 
-- **GPU:** A10G por defecto, unas 2–3 veces más rápida que una T4 de Kaggle.
-- **Costo:** se descuenta de los créditos de tu cuenta de Modal. Una canción cuesta unos centavos de dólar; un anuncio de voz, menos de un centavo. Revisa tu saldo y pon un **límite de gasto** en *Settings → Billing* de modal.com.
-- **Encendido:** la GPU se enciende sola cuando LibreTracks pide algo (la primera vez tarda 1–2 min) y LibreTracks la apaga en cuanto termina de descargar la canción o el anuncio (si LibreTracks se cierra antes, se apaga sola a los 2 minutos sin uso).
+- **GPU:** H100 por defecto (la más rápida que vale la pena para esto, unas 6–8 veces una T4 de Kaggle) con 8 núcleos y 32 GB de memoria, y todos los modelos cargados a la vez. Misma calidad máxima que el cuaderno completo.
+- **Costo:** se descuenta de los créditos de tu cuenta de Modal: unos 0,20–0,30 USD por canción (paga solo los minutos que trabaja); un anuncio de voz, un par de centavos. Revisa tu saldo y pon un **límite de gasto** en *Settings → Billing* de modal.com.
+- **Encendido:** la GPU se enciende sola cuando LibreTracks pide algo (la primera vez tarda 1–2 min) y al terminar de descargar la canción o el anuncio LibreTracks pregunta «¿Apagarlo?» (Apagar / Mantener encendido 15 min). Junto al enlace hay botones Encender y Apagar. Si nadie la apaga, se apaga sola a los 2 minutos sin uso.
 
 ## Instalarlo (una vez)
 
@@ -43,7 +43,7 @@ El enlace y la clave no cambian, y no vuelve a descargar los modelos.
 
 ## Opciones
 
-- Otra GPU (más rápida, algo más cara por hora pero termina antes): `SEPARADOR_GPU=A100 bash modal/instalar.sh`
+- Otra GPU: `SEPARADOR_GPU=A10G bash modal/instalar.sh` (más barata por hora, unas 3 veces más lenta) o `SEPARADOR_GPU=B200 bash modal/instalar.sh` (más nueva; aquí apenas gana y cuesta más)
 - Sin la voz de dos modelos (un poco más rápido): `SEPARADOR_VOZ_DOBLE=0 bash modal/instalar.sh`
 - Que espere más antes de apagarse sola (si LibreTracks no la apagó): `SEPARADOR_MINUTOS_ENCENDIDA=10 bash modal/instalar.sh`
 - Volver a descargar los modelos: `DESCARGAR=1 bash modal/instalar.sh`

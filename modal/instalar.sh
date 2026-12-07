@@ -20,8 +20,10 @@ if [ -z "$UV" ]; then
   echo "⚠️ No se pudo instalar uv. Cierra y abre la Terminal y vuelve a ejecutar: bash modal/instalar.sh"
   exit 1
 fi
-"$UV" tool install --quiet --python 3.11 --force modal
-MODAL="$UV tool run --python 3.11 modal"
+# cbor2 6.x no trae versión lista para Macs Intel (pediría compilar con Rust): la 5.x es
+# Python puro y Modal funciona igual con ella.
+"$UV" tool install --quiet --python 3.11 --force --with "cbor2<6" modal
+MODAL="$UV tool run --python 3.11 --with cbor2<6 modal"
 $MODAL --version
 
 echo "▶ 2/5 Sesión de Modal (se abre el navegador la primera vez)"

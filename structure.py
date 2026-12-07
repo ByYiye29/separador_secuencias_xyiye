@@ -254,11 +254,39 @@ WEAK_BEAT = 0.0          # logit: por debajo la IA no está segura de que ahí h
 WEAK_GAP = 3             # dos tramos dudosos con tan pocos pulsos seguros en medio son uno
 
 
-def steady_weak_beats(beats: np.ndarray, logits: np.ndarray) -> np.ndarray:
-    """Donde la IA no está segura de los pulsos (una intro sin batería, un corte, el
-    final que se apaga) los pulsos que propone tiemblan, y seguirlos llenaba la regla de
-    marcas (98, 109, 110… en cinco pulsos). Ahí el click sigue parejo: con el tempo de lo
-    que suena justo después (o antes), y entre dos partes seguras, repartido por igual."""
+SURE_BEAT = 3.0          # logit de un pulso que sirve de ancla (la banda tocando clara)
+ONSET_FPS_HOP = 256
+
+
+def onset_envelope(mix_path: Path) -> tuple[np.ndarray, float]:
+    """Cuánto «golpea» la mezcla en cada instante (todos los instrumentos: toms, piano,
+    guitarra…), para encajar el click donde la IA de pulsos duda."""
+    import librosa
+    import soundfile as sf
+
+    x, sr = sf.read(str(mix_path), dtype="float32", always_2d=True)
+    env = librosa.onset.onset_strength(y=x.mean(axis=1), sr=sr, hop_length=ONSET_FPS_HOP)
+    return env.astype(float), sr / ONSET_FPS_HOP
+
+
+def _onset_score(env: np.ndarray, fps: float, times: np.ndarray, period: float) -> float:
+    """Golpes que caen en estos pulsos (y, la mitad de peso, en sus corcheas)."""
+    def at(ts):
+        idx = np.round(np.asarray(ts) * fps).astype(int)
+        idx = idx[(idx >= 1) & (idx < len(env) - 1)]
+        return float(np.sum(np.maximum(np.maximum(env[idx - 1], env[idx]), env[idx + 1])))
+    return at(times) + 0.5 * at(times - period / 2)
+
+
+def steady_weak_beats(beats: np.ndarray, logits: np.ndarray,
+                      onsets: tuple[np.ndarray, float] | None = None) -> np.ndarray:
+    """Donde la IA no está segura de los pulsos (una intro de toms o de piano, un corte,
+    el final que se apaga) los pulsos que propone tiemblan, y seguirlos llenaba la regla
+    de marcas (98, 109, 110… en cinco pulsos). Ahí se hace como un músico: desde el primer
+    golpe SEGURO de la banda se busca el tempo y la cuenta que mejor caen sobre lo que de
+    verdad suena en ese tramo (`onsets`: toms, piano, guitarra…), y el click va parejo.
+    («Al Rey»: el click se apoyaba en un pulso corrido 30 ms y la intro de toms quedaba
+    fuera de sitio.)"""
     n = len(beats)
     if n < 8:
         return beats
@@ -275,31 +303,95 @@ def steady_weak_beats(beats: np.ndarray, logits: np.ndarray) -> np.ndarray:
         return beats
     out = list(beats)
 
-    def period(lo: int, hi: int) -> float | None:
+    def local_period(lo: int, hi: int) -> float | None:
         d = np.diff(beats[max(0, lo):min(n, hi)])
         return float(np.median(d)) if len(d) >= 3 else None
+
+    def steady_at(c: int, step: int) -> float:
+        """Dónde está de verdad el golpe c: la recta por los pulsos seguros que le siguen
+        (o le preceden), no su posición suelta (puede estar corrida decenas de ms)."""
+        idx = np.arange(c, c + 8 * step, step)
+        idx = idx[(idx >= 0) & (idx < n)]
+        if len(idx) < 4:
+            return float(beats[c])
+        k = (idx - c).astype(float)
+        slope, icept = np.polyfit(k, beats[idx], 1)
+        return float(icept)
+
+    def best_fit(anchor: float, direction: int, until: float, guess: float) -> tuple[float, float]:
+        """El golpe de partida (±40 ms) y el periodo (±8 % del de al lado) cuyos pulsos,
+        de `anchor` hacia `until`, caen sobre los golpes que suenan. -> (ancla, periodo)"""
+        if onsets is None:
+            return anchor, guess
+        env, fps = onsets
+
+        def mean_hits(ts):
+            idx = np.round(np.asarray(ts) * fps).astype(int)
+            idx = idx[(idx >= 1) & (idx < len(env) - 1)]
+            if len(idx) == 0:
+                return 0.0
+            return float(np.mean(np.maximum(np.maximum(env[idx - 1], env[idx]), env[idx + 1])))
+
+        best = (-1.0, anchor, guess)
+        for off in np.arange(-0.040, 0.0401, 0.0025):
+            t0 = anchor + off
+            for p in guess * np.linspace(0.92, 1.08, 97):
+                count = int(round(abs(until - t0) / p))
+                if count < 1:
+                    continue
+                ts = t0 + direction * np.arange(0, count + 1) * p
+                score = mean_hits(ts) + 0.5 * mean_hits(ts - p / 2)
+                if score > best[0] + 1e-9:
+                    best = (score, t0, p)
+        return best[1], best[2]
 
     # De atrás hacia adelante: así los índices de los tramos anteriores siguen valiendo.
     for a, b in reversed(runs):
         if a == 0 and b >= n - 1:
             return beats  # toda la canción dudosa: mejor no tocar
-        if a == 0:  # comienzo: hacia atrás desde el primer pulso seguro
-            p = period(b + 1, b + 9)
-            if p is None:
+        if a == 0:  # comienzo: hacia atrás desde el primer golpe seguro
+            c = next((i for i in range(b + 1, min(n, b + 12)) if s[i] >= SURE_BEAT), b + 1)
+            guess = local_period(c, c + 9)
+            if guess is None:
                 continue
-            grid = beats[b + 1] - np.arange(b + 1, 0, -1) * p
-        elif b >= n - 1:  # final: hacia adelante desde el último pulso seguro
-            p = period(a - 8, a)
-            if p is None:
+            anchor, p = best_fit(steady_at(c, 1), -1, float(beats[0]), guess)
+            count = int(round((anchor - beats[0]) / p))
+            grid = anchor - np.arange(count, 0, -1) * p
+            out[0:c + 1] = list(grid) + [anchor]
+        elif b >= n - 1:  # final: hacia adelante desde el último golpe seguro
+            c = next((i for i in range(a - 1, max(-1, a - 12), -1) if s[i] >= SURE_BEAT), a - 1)
+            guess = local_period(c - 8, c + 1)
+            if guess is None:
                 continue
-            grid = beats[a - 1] + np.arange(1, n - a + 1) * p
-        else:  # en medio: repartido por igual entre los dos pulsos seguros
-            p = period(a - 8, a) or period(b + 1, b + 9)
-            gap = beats[b + 1] - beats[a - 1]
-            count = max(1, int(round(gap / p))) if p else b - a + 2
-            grid = beats[a - 1] + np.arange(1, count) * (gap / count)
-        out[a:b + 1] = list(grid)
-        log.info("pulsos dudosos %.1f–%.1f s: click parejo", beats[a], beats[b])
+            anchor, p = best_fit(steady_at(c, -1), 1, float(beats[-1]), guess)
+            count = int(round((beats[-1] - anchor) / p))
+            out[c:] = [anchor] + list(anchor + np.arange(1, count + 1) * p)
+        else:  # en medio: entre los dos golpes seguros, la cuenta que mejor cae
+            lo = next((i for i in range(a - 1, max(-1, a - 12), -1) if s[i] >= SURE_BEAT), a - 1)
+            hi = next((i for i in range(b + 1, min(n, b + 12)) if s[i] >= SURE_BEAT), b + 1)
+            gap = beats[hi] - beats[lo]
+            near = local_period(lo - 8, lo + 1) or local_period(hi, hi + 9) or gap / (hi - lo)
+            # Los pulsos que contó la IA, repartidos parejos (un corte o un redoble no
+            # cambia el compás); solo si no cuadran con el tempo de al lado se busca la
+            # cuenta que mejor cae sobre lo que suena.
+            detected = hi - lo
+            if 0.85 <= (gap / detected) / near <= 1.18:
+                out[lo + 1:hi] = list(beats[lo] + np.arange(1, detected) * (gap / detected))
+                log.info("pulsos dudosos %.1f–%.1f s: click parejo", beats[a], beats[b])
+                continue
+            best = None
+            for count in {max(1, int(round(gap / near)) + d) for d in (-1, 0, 1)}:
+                p = gap / count
+                if not 0.85 <= p / near <= 1.18:
+                    continue
+                grid = beats[lo] + np.arange(1, count) * p
+                score = (_onset_score(onsets[0], onsets[1], grid, p) / max(1, len(grid))) if onsets else -abs(p - near)
+                if best is None or score > best[0]:
+                    best = (score, grid)
+            if best is None:
+                continue
+            out[lo + 1:hi] = list(best[1])
+        log.info("pulsos dudosos %.1f–%.1f s: click parejo sobre lo que suena", beats[a], beats[b])
     res = np.array(out, float)
     return res[res >= 0]
 
@@ -956,7 +1048,12 @@ def beat_grid(mix_path: Path, device: str) -> BeatGrid:
     beat_logits, down_logits = beat_activations(mix_path, device)
     raw, _ = dbn_beats(beat_logits, down_logits)
     beats = clean_beats(fix_double_time(refine(raw, beat_logits), beat_logits))
-    beats = steady_weak_beats(beats, beat_logits)
+    try:
+        onsets = onset_envelope(mix_path)
+    except Exception as e:  # sin golpes: el tempo de al lado
+        log.warning("Sin envolvente de ataques: %s", e)
+        onsets = None
+    beats = steady_weak_beats(beats, beat_logits, onsets)
     scores = downbeat_scores(beats, down_logits)
     main, denom = estimate_meter(scores)
     log.info("compás principal: %d/%d", main, denom)

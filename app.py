@@ -59,6 +59,9 @@ OPEN_ENABLED = os.environ.get("STEM_OPEN_LIBRETRACKS", "1") not in ("0", "false"
 # Anuncios de la voz guía con IA (cuaderno «Voz IA»): F5-TTS en su propio Python.
 VOICE_CUES = os.environ.get("STEM_VOICE_CUES", "0").lower() in ("1", "true", "yes", "on")
 VOICE_PYTHON = os.environ.get("STEM_VOICE_PYTHON") or sys.executable
+# En Modal (modal_app.py), la máquina se apaga cuando LibreTracks lo pide (POST /shutdown) al
+# terminar de descargar: así no se paga GPU encendida sin uso. En Kaggle o en casa no hay.
+SHUTDOWN_HOOK = None
 
 for d in (JOBS, MODELS):
     d.mkdir(parents=True, exist_ok=True)
@@ -819,6 +822,8 @@ def info(request: Request):
         "device": DEVICE, "precision": sp.precision_name(), "cache_models": sp.CACHE_MODELS,
         "limits": {"max_upload_mb": MAX_UPLOAD_MB, "keep_days": KEEP_DAYS},
         "auth_required": bool(API_TOKEN),
+        # Bajo demanda (Modal): se enciende al pedirle algo y LibreTracks la apaga al terminar
+        "power": {"on_demand": SHUTDOWN_HOOK is not None},
         # Anuncios IA de la voz guía de LibreTracks (POST /api/v1/voice-cues)
         "voice_cues": {"enabled": VOICE_CUES, "languages": ["es", "en"], "max_chars": 80},
         "modes": [
@@ -992,6 +997,29 @@ def voice_cue_audio(vid: str):
     if not JOB_ID_RE.match(vid) or _voice.get(vid, {}).get("status") != "done":
         raise HTTPException(404, "El anuncio no existe o no ha terminado")
     return FileResponse(VOICES / f"{vid}.wav", media_type="audio/wav", filename=f"{vid}.wav")
+
+
+def _busy() -> list[str]:
+    """Lo que está en marcha o esperando: con algo así no se apaga."""
+    with _lock:
+        busy = [f"job:{j['id']}" for j in _jobs.values() if j["status"] in ("queued", "running")]
+    busy += [f"analysis:{a['id']}" for a in _analyses.values() if a.get("status") in ("queued", "running")]
+    busy += [f"voice:{v['id']}" for v in _voice.values() if v.get("status") in ("queued", "running")]
+    return busy
+
+
+@api.post("/shutdown", tags=["Información"],
+          summary="Apagar la máquina (solo bajo demanda, p. ej. Modal) si no hay nada en marcha")
+def shutdown():
+    if SHUTDOWN_HOOK is None:
+        return {"stopping": False, "reason": "always_on"}
+    busy = _busy()
+    if busy:
+        return {"stopping": False, "reason": "busy", "busy": busy}
+    log.info("Apagado pedido por LibreTracks: no hay nada en marcha")
+    # Después de responder: el apagado espera a que terminen las peticiones en curso.
+    threading.Timer(1.0, SHUTDOWN_HOOK).start()
+    return {"stopping": True}
 
 
 @api.get("/analyses/{aid}", tags=["Análisis"],

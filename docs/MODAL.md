@@ -4,7 +4,7 @@
 
 - **GPU:** A10G por defecto, unas 2–3 veces más rápida que una T4 de Kaggle.
 - **Costo:** se descuenta de los créditos de tu cuenta de Modal. Una canción cuesta unos centavos de dólar; un anuncio de voz, menos de un centavo. Revisa tu saldo y pon un **límite de gasto** en *Settings → Billing* de modal.com.
-- **Encendido:** la GPU se enciende sola cuando LibreTracks pide algo (la primera vez tarda 1–2 min) y se apaga sola a los 5 minutos sin uso.
+- **Encendido:** la GPU se enciende sola cuando LibreTracks pide algo (la primera vez tarda 1–2 min) y LibreTracks la apaga en cuanto termina de descargar la canción o el anuncio (si LibreTracks se cierra antes, se apaga sola a los 2 minutos sin uso).
 
 ## Instalarlo (una vez)
 
@@ -45,7 +45,7 @@ El enlace y la clave no cambian, y no vuelve a descargar los modelos.
 
 - Otra GPU (más rápida, algo más cara por hora pero termina antes): `SEPARADOR_GPU=A100 bash modal/instalar.sh`
 - Sin la voz de dos modelos (un poco más rápido): `SEPARADOR_VOZ_DOBLE=0 bash modal/instalar.sh`
-- Que se mantenga encendida más tiempo entre canciones: `SEPARADOR_MINUTOS_ENCENDIDA=15 bash modal/instalar.sh`
+- Que espere más antes de apagarse sola (si LibreTracks no la apagó): `SEPARADOR_MINUTOS_ENCENDIDA=10 bash modal/instalar.sh`
 - Volver a descargar los modelos: `DESCARGAR=1 bash modal/instalar.sh`
 
 ## Si algo falla

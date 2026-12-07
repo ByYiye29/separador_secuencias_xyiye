@@ -27,7 +27,8 @@ import modal
 HERE = Path(__file__).resolve().parent
 GPU = os.environ.get("SEPARADOR_GPU", "A10G")
 # Minutos encendida sin peticiones antes de apagarse (se paga mientras está encendida).
-IDLE_MINUTES = int(os.environ.get("SEPARADOR_MINUTOS_ENCENDIDA", "5"))
+# LibreTracks la apaga en cuanto termina de descargar; esto es solo el respaldo (si se cierra antes).
+IDLE_MINUTES = int(os.environ.get("SEPARADOR_MINUTOS_ENCENDIDA", "2"))
 
 app = modal.App("separador")
 # Modelos (≈7 GB): se descargan una vez y quedan en tu cuenta.
@@ -101,5 +102,12 @@ def descargar():
 def web():
     os.chdir("/app")
     sys.path.insert(0, "/app")
-    from app import app as separador  # la misma API que en los cuadernos
-    return separador
+    import app as servidor  # la misma API que en los cuadernos
+
+    def apagar() -> None:
+        """Deja de aceptar peticiones y apaga la máquina al terminar las que están en curso."""
+        import modal.experimental
+        modal.experimental.stop_fetching_inputs()
+
+    servidor.SHUTDOWN_HOOK = apagar
+    return servidor.app

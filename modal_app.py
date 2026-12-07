@@ -66,6 +66,8 @@ image = (
         "torch", "torchaudio", "audio-separator[gpu]", "fastapi", "uvicorn[standard]", "python-multipart",
         "numpy", "soundfile", "audioread", "librosa", "soxr", "pyyaml", "requests",
         "beat-this", "all-in-one-infer",
+        # YouTube para el móvil (allí yt-dlp no corre): yt-dlp con Deno, que YouTube exige
+        "yt-dlp", "deno",
     )
     # Voz IA (F5-TTS + Whisper) en su propio entorno, que ve el PyTorch de arriba: sus
     # dependencias no cambian las del separador (como en los cuadernos).

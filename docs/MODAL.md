@@ -1,6 +1,6 @@
 # El separador en Modal
 
-[Modal](https://modal.com) pone el separador en una GPU que **solo se paga mientras trabaja** (por segundos), **sin cola, sin pestañas abiertas y con un enlace fijo**: lo pegas una vez en LibreTracks y siempre funciona. Hace lo mismo que el cuaderno completo de Kaggle (`Separador_Voz_IA`): separa en pistas (con la voz de dos modelos promediada), analiza tempo, compás, tono y partes, y crea los anuncios IA de la voz guía.
+[Modal](https://modal.com) pone el separador en una GPU que **solo se paga mientras trabaja** (por segundos), **sin cola, sin pestañas abiertas y con un enlace fijo**: lo pegas una vez en LibreTracks y siempre funciona. Hace lo mismo que el cuaderno completo de Kaggle (`Separador_Voz_IA`): separa en pistas (con la voz de dos modelos promediada), analiza tempo, compás, tono y partes, y crea los anuncios IA de la voz guía. Además descarga de YouTube para LibreTracks en el móvil (audio o video), donde yt-dlp no puede correr.
 
 - **GPU:** H100 por defecto (la más rápida que vale la pena para esto, unas 6–8 veces una T4 de Kaggle) con 8 núcleos y 32 GB de memoria, y todos los modelos cargados a la vez. Misma calidad máxima que el cuaderno completo.
 - **Costo:** se descuenta de los créditos de tu cuenta de Modal: unos 0,20–0,30 USD por canción (paga solo los minutos que trabaja); un anuncio de voz, un par de centavos. Revisa tu saldo y pon un **límite de gasto** en *Settings → Billing* de modal.com.

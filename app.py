@@ -893,6 +893,8 @@ def info(request: Request):
         "power": {"on_demand": SHUTDOWN_HOOK is not None},
         # Anuncios IA de la voz guía de LibreTracks (POST /api/v1/voice-cues)
         "voice_cues": {"enabled": VOICE_CUES, "languages": ["es", "en"], "max_chars": 80},
+        # YouTube en el separador (para el móvil, donde yt-dlp no corre)
+        "youtube": {"enabled": bool(YT_DLP)},
         "modes": [
             {"key": "max", "label": "Máxima calidad", "stems": sp.MODE_STEMS["max"],
              "description": "Modelos especializados por parte; separa voz principal y coros."},
@@ -987,6 +989,118 @@ async def create_analysis(
     _save_analysis(meta)
     threading.Thread(target=_run_analysis, args=(aid,), daemon=True, name=f"analysis-{aid}").start()
     return {"id": aid, "status": "queued", "url": f"/api/v1/analyses/{aid}"}
+
+
+# ---------------------------------------------------------------------------
+# YouTube desde el móvil: el separador descarga (yt-dlp) y el teléfono recibe el archivo
+# ---------------------------------------------------------------------------
+YT_DLP = shutil.which("yt-dlp")
+YOUTUBE = DATA / "youtube"
+_yt: dict[str, dict] = {}
+_YT_HOSTS = ("youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be")
+
+
+def _is_youtube(url: str) -> bool:
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(url.strip())
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower().removeprefix("www.")
+    return u.scheme in ("http", "https") and host in _YT_HOSTS
+
+
+def _run_youtube(yid: str) -> None:
+    meta = _yt[yid]
+    out = YOUTUBE / yid
+    out.mkdir(parents=True, exist_ok=True)
+    video = meta["kind"] == "video"
+    h = meta["height"]
+    fmt = (f"bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<={h}]+ba[ext=m4a]/bv*[height<={h}]+ba/"
+           f"b[height<={h}]/b") if video else "bestaudio[ext=m4a]/bestaudio"
+    cmd = [YT_DLP, "--no-playlist", "--no-warnings", "--newline", "-f", fmt,
+           "--progress-template", "download:LTPROG %(progress._percent_str)s",
+           "--print", "before_dl:LTTITLE %(title)s", "--print", "after_move:LTFILE %(filepath)s",
+           "-o", str(out / "%(id)s.%(ext)s")]
+    if video:
+        cmd += ["--merge-output-format", "mp4"]
+    cmd.append(meta["url"])
+    try:
+        meta.update(status="running", started_at=time.time(), stage="download")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        path = None
+        for line in proc.stdout:
+            line = line.strip()
+            if line.startswith("LTPROG"):
+                try:
+                    meta["progress"] = round(float(line[6:].strip().rstrip("%")) / 100 * (1.0 if video else 0.85), 3)
+                except ValueError:
+                    pass
+            elif line.startswith("LTTITLE "):
+                meta["title"] = line[8:].strip()
+            elif line.startswith("LTFILE "):
+                path = Path(line[7:].strip())
+        err = proc.stderr.read()
+        proc.wait()
+        if proc.returncode != 0 or not path or not path.exists():
+            last = next((l for l in reversed(err.splitlines()) if l.strip()), "") or f"código {proc.returncode}"
+            if "confirm you" in err.lower() or "sign in" in err.lower():
+                last = ("YouTube bloqueó la descarga desde el servidor (pide confirmar que no es un robot). "
+                        "Prueba más tarde o descárgala desde la computadora.")
+            raise RuntimeError(last)
+        title = safe_name(meta.get("title") or path.stem)
+        if not video and meta.get("wav"):
+            meta.update(stage="convert", progress=0.9)
+            wav = out / f"{title}.wav"
+            ffmpeg("-i", str(path), "-vn", "-c:a", "pcm_s24le", str(wav))
+            path.unlink(missing_ok=True)
+            path = wav
+        else:
+            final = out / f"{title}{path.suffix}"
+            if final != path:
+                path.rename(final)
+                path = final
+        meta.update(status="done", progress=1.0, stage="done", file_name=path.name, path=str(path),
+                    ended_at=time.time(), error=None)
+        log.info("YouTube %s: %s listo", yid, path.name)
+    except Exception as e:
+        log.error("YouTube %s falló: %s", yid, e)
+        meta.update(status="error", error=str(e)[:500], ended_at=time.time())
+
+
+@api.post("/youtube", tags=["YouTube"],
+          summary="Descargar de YouTube en el separador (para el móvil): audio (WAV o el original) o video MP4")
+def create_youtube(url: str = Form(...), kind: Literal["audio", "video"] = Form("audio"),
+                   height: int = Form(1080), wav: bool = Form(True)):
+    if not YT_DLP:
+        raise HTTPException(404, "Este separador no descarga de YouTube (usa el de Modal)")
+    if not _is_youtube(url):
+        raise HTTPException(422, "Eso no parece un enlace de YouTube")
+    yid = uuid.uuid4().hex[:12]
+    _yt[yid] = {"id": yid, "url": url.strip(), "kind": kind, "height": max(144, min(int(height), 4320)),
+                "wav": bool(wav), "status": "queued", "progress": 0.0, "stage": "queued", "title": "",
+                "created_at": time.time(), "error": None}
+    threading.Thread(target=_run_youtube, args=(yid,), daemon=True, name=f"youtube-{yid}").start()
+    return {"id": yid, "status": "queued", "url": f"/api/v1/youtube/{yid}"}
+
+
+@api.get("/youtube/{yid}", tags=["YouTube"], summary="Estado de la descarga (y la URL del archivo al terminar)")
+def get_youtube(yid: str):
+    if not JOB_ID_RE.match(yid) or yid not in _yt:
+        raise HTTPException(404, "Descarga no encontrada")
+    meta = {k: v for k, v in _yt[yid].items() if k != "path"}
+    if meta["status"] == "done":
+        meta["file_url"] = f"/api/v1/youtube/{yid}/file"
+    return JSONResponse(meta, headers={"Cache-Control": "no-store"})
+
+
+@api.get("/youtube/{yid}/file", tags=["YouTube"], summary="El archivo descargado")
+def youtube_file(yid: str):
+    meta = _yt.get(yid) if JOB_ID_RE.match(yid) else None
+    if not meta or meta.get("status") != "done":
+        raise HTTPException(404, "La descarga no existe o no ha terminado")
+    meta["delivered"] = True
+    return FileResponse(meta["path"], filename=meta["file_name"])
 
 
 # ---------------------------------------------------------------------------
@@ -1093,6 +1207,9 @@ def _busy() -> list[str]:
     busy += [f"choosing:{a['id']}" for a in _analyses.values()
              if a.get("status") == "done" and a["id"] not in used and recent(a)]
     busy += [f"voice:{v['id']}" for v in _voice.values() if v.get("status") in ("queued", "running")]
+    busy += [f"youtube:{y['id']}" for y in _yt.values() if y.get("status") in ("queued", "running")]
+    busy += [f"youtube-undelivered:{y['id']}" for y in _yt.values()
+             if y.get("status") == "done" and not y.get("delivered") and recent(y)]
     busy += [f"voice-undelivered:{v['id']}" for v in _voice.values()
              if v.get("status") == "done" and not v.get("delivered") and recent(v)]
     return busy

@@ -25,11 +25,27 @@ cd separador_secuencias_xyiye && bash modal/instalar.sh
 El instalador:
 1. instala uv y la herramienta de Modal;
 2. abre el navegador para que inicies sesión en tu cuenta de Modal (solo la primera vez);
-3. crea una clave para que solo tu LibreTracks pueda usar tu separador;
+3. crea tu clave (y conserva la de la primera instalación);
 4. descarga los modelos (≈7 GB) a tu cuenta de Modal, una sola vez (10–20 min, sin gastar GPU);
-5. publica el separador y te muestra **el enlace para LibreTracks**: `https://….modal.run/?token=…`
+5. publica el separador y te muestra **tu clave**.
 
-Pega ese enlace en LibreTracks, en **Separar canción en pistas** o en **Voz guía → Anuncios personalizados → ＋ Crear anuncio personalizado IA**. Es la misma conexión para las dos cosas: basta pegarlo una vez.
+LibreTracks ya trae la dirección del separador: escribe tu clave una vez en **Separar canción en pistas → Clave** (sirve también para los anuncios IA de la voz guía).
+
+## Claves: una por persona
+
+Cada persona que use tu separador (tú en cada dispositivo, tus amigos) escribe **una clave** una sola vez en LibreTracks; la dirección ya viene puesta en la app. Las claves se guardan solo en tu computadora (`~/.separador_modal_claves`) y en tu cuenta de Modal.
+
+```bash
+cd ~/separador_secuencias_xyiye && bash modal/claves.sh nueva "Ana"
+```
+crea la clave de Ana (algo como `cedro-gozo-luz-41`): díselas y que la escriba en **Separar canción en pistas → Clave**.
+
+```bash
+cd ~/separador_secuencias_xyiye && bash modal/claves.sh
+```
+muestra todas las claves, y `bash modal/claves.sh quitar "Ana"` le quita el acceso sin tocar las demás.
+
+Seguridad: sin una clave válida el separador no hace nada; si alguien sin clave enciende la máquina, se apaga enseguida, y quien prueba claves al azar queda bloqueado. Pon además un límite de gasto en Modal.
 
 ## Actualizarlo
 

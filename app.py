@@ -92,6 +92,17 @@ app.add_middleware(
 app.mount("/static", StaticFiles(directory=BASE / "static"), name="static")
 
 
+@app.middleware("http")
+async def _guard_outside_api(request: Request, call_next):
+    """Bajo demanda (Modal) con claves: fuera de la API (la web, /docs) no se entra sin
+    clave; una visita así a una máquina recién encendida la apaga."""
+    if (SHUTDOWN_HOOK is not None and API_TOKENS and request.method != "OPTIONS"
+            and not request.url.path.startswith("/api/") and _owner(_token_of(request)) is None):
+        _unauthorized_wake()
+        return JSONResponse({"detail": "No encontrado"}, status_code=404)
+    return await call_next(request)
+
+
 # ---------------------------------------------------------------------------
 # Opciones de un trabajo
 # ---------------------------------------------------------------------------
@@ -761,13 +772,69 @@ threading.Thread(target=worker, daemon=True, name="stem-worker").start()
 # ---------------------------------------------------------------------------
 # Seguridad (token opcional)
 # ---------------------------------------------------------------------------
-def require_token(request: Request) -> None:
-    if not API_TOKEN:
-        return
+def _parse_tokens(raw: str) -> dict[str, str]:
+    """STEM_API_TOKEN: una clave, o varias separadas por comas, cada una con el nombre de
+    su dueño delante («Yiye:cedro-gozo-41,Ana:monte-luz-17»): cada persona tiene la suya
+    y se puede quitar sin cambiar las demás. -> {clave: nombre}."""
+    out: dict[str, str] = {}
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, key = part.rpartition(":") if ":" in part else ("", "", part)
+        if key.strip():
+            out[key.strip()] = name.strip() or "clave"
+    return out
+
+
+API_TOKENS = _parse_tokens(API_TOKEN)
+_authorized = False      # alguna petición con clave válida desde que se encendió
+_guard_fired = False
+_seen_users: set[str] = set()
+
+
+def _token_of(request: Request) -> str:
     auth = request.headers.get("authorization", "")
-    tok = auth[7:].strip() if auth.lower().startswith("bearer ") else request.query_params.get("token", "")
-    if tok != API_TOKEN:
-        raise HTTPException(401, "Falta el token de la API o no es correcto")
+    return auth[7:].strip() if auth.lower().startswith("bearer ") else request.query_params.get("token", "")
+
+
+def _owner(tok: str) -> str | None:
+    import hmac
+    return next((name for key, name in API_TOKENS.items() if hmac.compare_digest(tok, key)), None)
+
+
+def _unauthorized_wake() -> None:
+    """Bajo demanda (Modal): si la máquina se encendió para alguien sin clave válida y
+    nadie con clave la está usando, se apaga enseguida (no se gasta GPU en extraños)."""
+    global _guard_fired
+    if SHUTDOWN_HOOK is None or _authorized or _guard_fired or _busy():
+        return
+    _guard_fired = True
+    log.warning("Petición sin clave válida en una máquina recién encendida: se apaga")
+    threading.Timer(1.0, SHUTDOWN_HOOK).start()
+
+
+_failures: list[float] = []   # intentos con clave equivocada (para frenar a quien adivina)
+FAILURES_PER_MINUTE = 20
+
+
+def require_token(request: Request) -> None:
+    global _authorized
+    if not API_TOKENS:
+        return
+    now = time.time()
+    _failures[:] = [t for t in _failures if now - t < 60]
+    if len(_failures) >= FAILURES_PER_MINUTE:
+        raise HTTPException(429, "Demasiados intentos con una clave equivocada: espera un minuto")
+    owner = _owner(_token_of(request))
+    if owner is None:
+        _failures.append(now)
+        _unauthorized_wake()
+        raise HTTPException(401, "Falta la clave del separador o no es correcta")
+    _authorized = True
+    if owner not in _seen_users:
+        _seen_users.add(owner)
+        log.info("Usa el separador: %s", owner)
 
 
 # ---------------------------------------------------------------------------

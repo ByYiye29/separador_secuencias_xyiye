@@ -11,7 +11,7 @@
 Desde la **Terminal** de tu Mac (Aplicaciones → Utilidades → Terminal):
 
 1. Si es la primera vez que usas `git` en la Mac, macOS ofrecerá instalar las «herramientas de línea de comandos»: acepta y espera a que terminen.
-2. Necesitas **Python 3.11 o más nuevo**. Si no lo tienes, el instalador te avisa: descárgalo de https://www.python.org/downloads/ (botón amarillo), instálalo, cierra y vuelve a abrir la Terminal.
+2. No hace falta instalar Python: el instalador usa [uv](https://docs.astral.sh/uv/), que descarga sola la versión que necesita.
 3. Copia y pega:
 
 ```bash
@@ -23,7 +23,7 @@ cd separador_secuencias_xyiye && bash modal/instalar.sh
 ```
 
 El instalador:
-1. instala la herramienta de Modal;
+1. instala uv y la herramienta de Modal;
 2. abre el navegador para que inicies sesión en tu cuenta de Modal (solo la primera vez);
 3. crea una clave para que solo tu LibreTracks pueda usar tu separador;
 4. descarga los modelos (≈7 GB) a tu cuenta de Modal, una sola vez (10–20 min, sin gastar GPU);
@@ -51,5 +51,4 @@ El enlace y la clave no cambian, y no vuelve a descargar los modelos.
 ## Si algo falla
 
 - **«No responde» la primera vez:** la GPU se está encendiendo; espera 1–2 minutos y pulsa otra vez «Probar conexión».
-- **Error de certificados (SSL) al instalar:** abre la carpeta de Python en Aplicaciones y ejecuta «Install Certificates.command».
 - **Ver qué pasa en el servidor:** en modal.com → *Apps* → `separador` → *Logs*.

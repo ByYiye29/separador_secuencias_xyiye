@@ -8,21 +8,21 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 echo "▶ 1/5 Herramienta de Modal"
-# Modal necesita Python 3.11 o más nuevo (el «python3» que trae la Mac suele ser 3.9).
-PY=""
-for c in python3.13 python3.12 python3.11 python3; do
-  if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-    PY="$c"; break
-  fi
-done
-if [ -z "$PY" ]; then
-  echo "⚠️ Falta Python 3.11 o más nuevo. Instálalo desde https://www.python.org/downloads/ (botón amarillo «Download Python»),"
-  echo "   cierra y vuelve a abrir la Terminal, y ejecuta otra vez: bash modal/instalar.sh"
+# Con uv: descarga sola una Python compatible (la misma 3.11 que usa el separador en Modal) y
+# piezas ya compiladas. Con la Python del sistema, en Macs Intel, pip intentaba compilar cbor2.
+if ! command -v uv >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/uv" ] && [ ! -x "$HOME/.cargo/bin/uv" ]; then
+  curl -LsSf https://astral.sh/uv/install.sh | sh
+fi
+UV="$(command -v uv 2>/dev/null || true)"
+[ -z "$UV" ] && [ -x "$HOME/.local/bin/uv" ] && UV="$HOME/.local/bin/uv"
+[ -z "$UV" ] && [ -x "$HOME/.cargo/bin/uv" ] && UV="$HOME/.cargo/bin/uv"
+if [ -z "$UV" ]; then
+  echo "⚠️ No se pudo instalar uv. Cierra y abre la Terminal y vuelve a ejecutar: bash modal/instalar.sh"
   exit 1
 fi
-echo "  usando $($PY --version)"
-$PY -m pip install --user --quiet --upgrade modal
-MODAL="$PY -m modal"
+"$UV" tool install --quiet --python 3.11 --force modal
+MODAL="$UV tool run --python 3.11 modal"
+$MODAL --version
 
 echo "▶ 2/5 Sesión de Modal (se abre el navegador la primera vez)"
 if ! $MODAL token info >/dev/null 2>&1; then
@@ -32,7 +32,7 @@ fi
 echo "▶ 3/5 Clave para que solo tu LibreTracks use el separador"
 CLAVE_FILE="$HOME/.separador_modal_clave"
 if [ ! -s "$CLAVE_FILE" ]; then
-  $PY -c "import secrets; print(secrets.token_urlsafe(18))" > "$CLAVE_FILE"
+  openssl rand -base64 18 | tr '+/' '-_' | tr -d '=\n' > "$CLAVE_FILE"
   chmod 600 "$CLAVE_FILE"
 fi
 CLAVE="$(cat "$CLAVE_FILE")"

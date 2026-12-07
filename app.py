@@ -996,15 +996,38 @@ def get_voice_cue(vid: str):
 def voice_cue_audio(vid: str):
     if not JOB_ID_RE.match(vid) or _voice.get(vid, {}).get("status") != "done":
         raise HTTPException(404, "El anuncio no existe o no ha terminado")
+    _voice[vid]["delivered"] = True
     return FileResponse(VOICES / f"{vid}.wav", media_type="audio/wav", filename=f"{vid}.wav")
 
 
+# Algo terminado que aún nadie se llevó (desde cualquier dispositivo) cuenta como pendiente
+# este tiempo: si no, un «Apagar» desde otro dispositivo lo perdería.
+PENDING_SECONDS = 30 * 60
+
+
 def _busy() -> list[str]:
-    """Lo que está en marcha o esperando: con algo así no se apaga."""
+    """Lo que está en marcha o esperando a alguien: con algo así no se apaga.
+    - trabajos, análisis y anuncios en cola o en marcha;
+    - separaciones terminadas cuyo paquete aún no se descargó (alguien escucha las pistas);
+    - análisis terminados que aún no se usaron para separar (alguien elige pistas);
+    - anuncios terminados que aún no se descargaron."""
+    now = time.time()
+
+    def recent(item: dict) -> bool:
+        return now - float(item.get("ended_at") or now) < PENDING_SECONDS
+
     with _lock:
-        busy = [f"job:{j['id']}" for j in _jobs.values() if j["status"] in ("queued", "running")]
+        jobs = list(_jobs.values())
+    busy = [f"job:{j['id']}" for j in jobs if j["status"] in ("queued", "running")]
+    busy += [f"undelivered:{j['id']}" for j in jobs
+             if j["status"] == "done" and not j.get("delivered") and recent(j)]
+    used = {j.get("analysis_id") for j in jobs}
     busy += [f"analysis:{a['id']}" for a in _analyses.values() if a.get("status") in ("queued", "running")]
+    busy += [f"choosing:{a['id']}" for a in _analyses.values()
+             if a.get("status") == "done" and a["id"] not in used and recent(a)]
     busy += [f"voice:{v['id']}" for v in _voice.values() if v.get("status") in ("queued", "running")]
+    busy += [f"voice-undelivered:{v['id']}" for v in _voice.values()
+             if v.get("status") == "done" and not v.get("delivered") and recent(v)]
     return busy
 
 
@@ -1239,6 +1262,7 @@ def manifest(job_id: str):
 @api.get("/jobs/{job_id}/zip", tags=["Descargas"], summary="Todas las pistas en un ZIP")
 def get_zip(job_id: str):
     jd, job = _done_job(job_id)
+    job["delivered"] = True
     song = safe_name(job.get("title") or Path(job["filename"]).stem)
     if job.get("options", {}).get("ascii_names"):
         song = ascii_name(song)
@@ -1259,6 +1283,7 @@ def _ltpkg_name(job: dict) -> str:
          summary="Paquete de canción de LibreTracks (.ltpkg): abrirlo añade la canción al setlist")
 def get_ltpkg(job_id: str):
     jd, job = _done_job(job_id)
+    job["delivered"] = True  # ya se lo llevaron: no impide apagar
     tmp = jd / f"ltpkg-{uuid.uuid4().hex[:8]}.ltpkg"
     build_ltpkg(job, jd, tmp)
     return FileResponse(tmp, media_type="application/x-libretracks-package", filename=_ltpkg_name(job),

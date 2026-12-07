@@ -11,6 +11,7 @@ Instalación (una vez, desde tu computadora; lo hace modal/instalar.sh):
 
 En LibreTracks se pega `https://<tu-enlace>.modal.run/?token=<clave>`.
 
+Calidad «ultra» por defecto (más modelos promediados que en Kaggle; ver STEM_QUALITY abajo).
 GPU: H100 por defecto (la más rápida que vale la pena aquí: ≈6–8 veces una T4 de Kaggle, con
 80 GB para tener todos los modelos cargados a la vez), con 8 núcleos y 32 GB para las partes que
 no son de GPU (audio, análisis, exportar). Para otra, al desplegar:
@@ -55,6 +56,10 @@ ENV = {
     # Voz de dos modelos gemelos promediada, como el cuaderno completo en Kaggle (allí va en la
     # segunda GPU; aquí añade 1–2 min con una sola). "0" para ir más rápido.
     "STEM_VOCALS_ENSEMBLE": os.environ.get("SEPARADOR_VOZ_DOBLE", "1"),
+    # Calidad «ultra»: voz/instrumental con 4 modelos promediados y voz principal/coros
+    # con 3, ventanas solapadas ×8 (menos ruidos y restos de una pista en otra). Añade
+    # unos 2–3 min por canción en la H100. "max" para la de los cuadernos de Kaggle.
+    "STEM_QUALITY": os.environ.get("SEPARADOR_CALIDAD", "ultra" if BIG_GPU else "max"),
     "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     "PYTHONUNBUFFERED": "1",
 }

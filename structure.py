@@ -49,6 +49,7 @@ SAME_TEMPO = 0.02
 SNAP_TO_START = 0.03     # un primer tiempo 1 tan cerca del inicio va en el inicio (proposal.rs)
 ODD_BAR_PENALTY = float(os.environ.get("STEM_ODD_BAR_PENALTY", "8"))  # evidencia para un compás que no es de 4
 BAR_LENGTHS = (2, 3, 4, 5, 6)
+SAME_DOWNBEAT = 2.5      # logits: el pulso 4 «es tiempo 1» (3/4) si está así de cerca del 1
 
 
 # --------------------------------------------------------------------------
@@ -166,7 +167,8 @@ def tempo_segments(beats: np.ndarray, tol: float = TOL) -> list[Segment]:
             j += 1
         k = np.arange(i0, last_ok + 1)
         good = np.abs(beats[i0:last_ok + 1] - (a * k + b)) <= tol
-        segs.append(Segment(beats[i0:last_ok + 1][good], k[good].astype(float)))
+        if good.sum() >= 2:  # un tramo sin pulsos que encajen no es un tramo
+            segs.append(Segment(beats[i0:last_ok + 1][good], k[good].astype(float)))
         i0 = last_ok + 1
     return segs
 
@@ -192,6 +194,60 @@ def merge_glitches(segs: list[Segment], tol: float = TOL) -> list[Segment]:
                 changed = True
                 break
     return segs
+
+
+DOUBLE_WINDOW = 12       # pulsos para decidir que un tramo va al doble
+DOUBLE_CONTRAST = 2.0    # el pulso falso es mucho más débil que el real (en logits)
+
+
+def _strength(beats: np.ndarray, logits: np.ndarray) -> np.ndarray:
+    out = []
+    for t in beats:
+        f = int(round(t * FPS))
+        lo, hi = max(0, f - 1), min(len(logits), f + 2)
+        out.append(float(np.max(logits[lo:hi])) if hi > lo else -10.0)
+    return np.array(out)
+
+
+def fix_double_time(beats: np.ndarray, logits: np.ndarray) -> np.ndarray:
+    """En las partes lentas el detector suele marcar el doble de pulsos (las
+    subdivisiones): uno fuerte y uno débil, alternados, justo cuando el tempo «cae a
+    la mitad» respecto a lo que suena antes o después. El metrónomo debe seguir con el
+    mismo pulso: en esos tramos se quitan los débiles. (Un cambio real de tempo no
+    alterna fuerte/débil; una canción que va al doble de principio a fin no se toca.)"""
+    n = len(beats)
+    if n < 3 * DOUBLE_WINDOW:
+        return beats
+    s = _strength(beats, logits)
+    nb = np.convolve(np.pad(s, 1, mode="edge"), [0.5, 0, 0.5], mode="valid")
+    sign = np.where(np.arange(n) % 2 == 0, 1.0, -1.0)
+    alt = np.convolve(sign * (s - nb), np.ones(DOUBLE_WINDOW) / DOUBLE_WINDOW, mode="same")
+    strong = np.abs(alt) > DOUBLE_CONTRAST
+    keep = np.ones(n, bool)
+    i = 0
+    while i < n:
+        if not strong[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and strong[j + 1] and np.sign(alt[j + 1]) == np.sign(alt[i]):
+            j += 1
+        if j - i + 1 >= DOUBLE_WINDOW:
+            period = float(np.median(np.diff(beats[i:j + 1])))
+            refs = []
+            if i >= 4:
+                refs.append(float(np.median(np.diff(beats[max(0, i - DOUBLE_WINDOW):i + 1]))))
+            if j <= n - 5:
+                refs.append(float(np.median(np.diff(beats[j:j + DOUBLE_WINDOW + 1]))))
+            # al doble de lo que suena justo antes o después (tempo que «se parte» en dos)
+            if any(0.4 <= period / r <= 0.62 for r in refs):
+                weak_parity = 1 if alt[i] > 0 else 0  # alt > 0: los pares son los fuertes
+                idx = np.arange(i, j + 1)
+                keep[idx[idx % 2 == weak_parity]] = False
+                log.info("tramo al doble %.1f–%.1f s: %d pulsos débiles fuera",
+                         beats[i], beats[j], int((~keep[i:j + 1]).sum()))
+        i = j + 1
+    return beats[keep]
 
 
 def clean_beats(beats: np.ndarray) -> np.ndarray:
@@ -246,8 +302,18 @@ def estimate_meter(scores: np.ndarray) -> tuple[int, int]:
         return 4, 4
     if main in (3, 6):
         # 3/4: el tiempo 1 vuelve cada 3 pulsos con la misma fuerza; 6/8: cada 6, y a los 3
-        # solo un acento menor.
-        main = 3 if ac(3) >= 0.75 * ac(6) else 6
+        # solo un acento menor. Se mira directamente: agrupando de 6 en 6, ¿el pulso 4 es
+        # casi tan «tiempo 1» como el 1? (Comparar autocorrelaciones fallaba en vivo, con
+        # el tempo cambiando: daba 3/4 en un 6/8.)
+        bars = bar_lines(np.asarray(scores, float), main=6)
+        pos = np.full(len(scores), -1)
+        for a, b in zip(bars, list(bars[1:]) + [len(scores)]):
+            pos[a:b] = np.arange(b - a)
+        s = np.asarray(scores, float)
+        if (pos == 0).sum() >= 4 and (pos == 3).sum() >= 4:
+            main = 3 if np.median(s[pos == 3]) >= np.median(s[pos == 0]) - SAME_DOWNBEAT else 6
+        else:
+            main = 3 if ac(3) >= 0.75 * ac(6) else 6
     return (6, 8) if main == 6 else (main, 4)
 
 
@@ -785,7 +851,7 @@ def beat_grid(mix_path: Path, device: str) -> BeatGrid:
     """Pulsos y compases de la mezcla (Beat This! + limpieza + compases)."""
     beat_logits, down_logits = beat_activations(mix_path, device)
     raw, _ = dbn_beats(beat_logits, down_logits)
-    beats = clean_beats(refine(raw, beat_logits))
+    beats = clean_beats(fix_double_time(refine(raw, beat_logits), beat_logits))
     scores = downbeat_scores(beats, down_logits)
     main, denom = estimate_meter(scores)
     log.info("compás principal: %d/%d", main, denom)

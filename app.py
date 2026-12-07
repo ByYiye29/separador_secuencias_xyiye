@@ -886,7 +886,7 @@ def info(request: Request):
     return {
         "name": "Separador de secuencias", "version": VERSION,
         "libretracks": {"package": True, "can_open_here": _is_local(request) and OPEN_ENABLED},
-        "device": DEVICE, "precision": sp.precision_name(), "cache_models": sp.CACHE_MODELS,
+        "device": DEVICE, "precision": sp.precision_name(), "quality": sp.QUALITY, "cache_models": sp.CACHE_MODELS,
         "limits": {"max_upload_mb": MAX_UPLOAD_MB, "keep_days": KEEP_DAYS},
         "auth_required": bool(API_TOKEN),
         # Bajo demanda (Modal): se enciende al pedirle algo y LibreTracks la apaga al terminar
@@ -895,6 +895,8 @@ def info(request: Request):
         "voice_cues": {"enabled": VOICE_CUES, "languages": ["es", "en"], "max_chars": 80},
         # YouTube en el separador (para el móvil, donde yt-dlp no corre)
         "youtube": {"enabled": bool(YT_DLP)},
+        # «Analizar canción» de LibreTracks con la misma IA que al separar (POST /api/v1/structure)
+        "structure": {"enabled": STRUCTURE_DEFAULT},
         "modes": [
             {"key": "max", "label": "Máxima calidad", "stems": sp.MODE_STEMS["max"],
              "description": "Modelos especializados por parte; separa voz principal y coros."},
@@ -1181,6 +1183,64 @@ def voice_cue_audio(vid: str):
     return FileResponse(VOICES / f"{vid}.wav", media_type="audio/wav", filename=f"{vid}.wav")
 
 
+# ---------------------------------------------------------------------------
+# «Analizar canción» de LibreTracks: tempo, compás, tono y partes sin separar,
+# con el mismo análisis que va dentro del paquete al separar (structure.py)
+# ---------------------------------------------------------------------------
+STRUCTURES = DATA / "structure"
+_struct: dict[str, dict] = {}
+
+
+def _run_struct(sid: str) -> None:
+    meta = _struct[sid]
+    sd = STRUCTURES / sid
+    mix = sd / "mix.wav"
+    try:
+        ffmpeg("-i", str(sd / meta["upload_name"]), "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_f32le", str(mix))
+        meta["duration"] = probe_duration(mix)
+
+        def progress(f: float) -> None:
+            meta["progress"] = round(float(f), 3)
+
+        with _gpu_lock:  # espera si hay una separación en marcha
+            meta.update(status="running", started_at=time.time())
+            sp.run_structure(sp.Runner(MODELS, sd, progress), mix, sd, progress)
+        result = json.loads((sd / "structure.json").read_text())
+        if "error" in result:
+            raise RuntimeError(result["error"])
+        meta.update(status="done", progress=1.0, result=result, ended_at=time.time())
+        log.info("Análisis %s listo en %.0f s", sid, time.time() - meta["started_at"])
+    except Exception as e:
+        log.error("Análisis de la canción %s falló:\n%s", sid, traceback.format_exc())
+        meta.update(status="error", error=_error_text(e), ended_at=time.time())
+    finally:
+        shutil.rmtree(sd, ignore_errors=True)  # solo queda el resultado (en memoria)
+
+
+@api.post("/structure", tags=["Análisis"],
+          summary="Analizar una canción sin separarla: tempo (marcas de LibreTracks), compás, tono y partes")
+async def create_structure(file: UploadFile = File(..., description="Audio: WAV, FLAC, MP3, M4A, OGG, AIFF…")):
+    if not STRUCTURE_DEFAULT:
+        raise HTTPException(404, "Este separador no analiza tempo y partes (STEM_STRUCTURE=1)")
+    sid = uuid.uuid4().hex[:12]
+    upload = await _receive_upload(file, STRUCTURES / sid)
+    _struct[sid] = {"id": sid, "status": "queued", "progress": 0.0, "filename": file.filename or "cancion",
+                    "upload_name": upload.name, "created_at": time.time(), "error": None}
+    threading.Thread(target=_run_struct, args=(sid,), daemon=True, name=f"structure-{sid}").start()
+    return {"id": sid, "status": "queued", "url": f"/api/v1/structure/{sid}"}
+
+
+@api.get("/structure/{sid}", tags=["Análisis"],
+         summary="Estado y, al terminar, el análisis (marcas de tempo y compás, partes, tono)")
+def get_structure(sid: str):
+    if not JOB_ID_RE.match(sid) or sid not in _struct:
+        raise HTTPException(404, "Análisis no encontrado")
+    meta = _struct[sid]
+    if meta["status"] == "done":
+        meta["delivered"] = True
+    return JSONResponse({k: v for k, v in meta.items() if k != "upload_name"}, headers={"Cache-Control": "no-store"})
+
+
 # Algo terminado que aún nadie se llevó (desde cualquier dispositivo) cuenta como pendiente
 # este tiempo: si no, un «Apagar» desde otro dispositivo lo perdería.
 PENDING_SECONDS = 30 * 60
@@ -1212,6 +1272,9 @@ def _busy() -> list[str]:
              if y.get("status") == "done" and not y.get("delivered") and recent(y)]
     busy += [f"voice-undelivered:{v['id']}" for v in _voice.values()
              if v.get("status") == "done" and not v.get("delivered") and recent(v)]
+    busy += [f"structure:{s['id']}" for s in _struct.values() if s.get("status") in ("queued", "running")]
+    busy += [f"structure-undelivered:{s['id']}" for s in _struct.values()
+             if s.get("status") == "done" and not s.get("delivered") and recent(s)]
     return busy
 
 

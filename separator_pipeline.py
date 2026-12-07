@@ -57,6 +57,26 @@ M_DRUMSEP = "MDX23C-DrumSep-aufr33-jarredou.ckpt"
 MEGA_RELEASE = "https://github.com/ZFTurbo/Music-Source-Separation-Training/releases/download/v1.0.21/"
 MEGA_CKPT = "mvsep_mega_model_bs_roformer_53_stems_v1.ckpt"
 MEGA_CONFIG = "mvsep_mega_model_bs_roformer_53_stems.yaml"
+# Calidad «ultra» (Modal con H100: STEM_QUALITY=ultra). Donde más se oyen los ruidos es
+# en la división voz / instrumental (restos de voz en los instrumentos, instrumento que
+# se cuela en la voz) y en voz principal / coros: ahí se promedian varios modelos de
+# arquitecturas distintas, que se equivocan en sitios distintos, así que el promedio
+# limpia lo que uno solo deja. Combinaciones de la guía de la comunidad (deton24) que
+# trae audio-separator («vocal_balanced» y «karaoke»), más los dos BS-Roformer de siempre.
+QUALITY = os.environ.get("STEM_QUALITY", "max").strip().lower()
+ULTRA = QUALITY == "ultra"
+VOCALS_ULTRA = (
+    M_VOCALS,                                     # BS-Roformer viperx 1297
+    M_VOCALS_2,                                   # su gemelo (ep 368)
+    "bs_roformer_vocals_resurrection_unwa.ckpt",  # BS-Roformer Resurrection (unwa)
+    "melband_roformer_big_beta6x.ckpt",           # Mel-Roformer Big Beta 6X (unwa)
+)
+KARAOKE_ULTRA = (
+    M_KARAOKE,                                    # Mel-Roformer karaoke aufr33/viperx
+    "mel_band_roformer_karaoke_gabox_v2.ckpt",
+    "mel_band_roformer_karaoke_becruily.ckpt",
+)
+
 MEGA_SHA256 = {
     MEGA_CKPT: "c62820893bbf86d4e734f966bd142d9157cfc8bb8e79e9d8f9ea553f3ff3519f",
     MEGA_CONFIG: "7e198062a251587088adb91215a4f44ab59e67bd62fcc805cf54d6e7dfc51103",
@@ -264,7 +284,8 @@ CPU_BF16 = DEVICE_KIND == "cpu" and (_bf in ("1", "true", "yes") or (_bf == "aut
 # Con GPU se usa 4 (mejor calidad); en CPU 2 (la mitad de tiempo, diferencia mínima).
 _ov = os.environ.get("STEM_OVERLAP")
 # En Mac (MPS) la GPU comparte la RAM del sistema: se usan los valores de CPU.
-OVERLAP = int(_ov) if _ov else (4 if DEVICE_KIND == "cuda" else 2)
+# En «ultra» 8 (como en UVR): ventanas más solapadas = sin costuras entre bloques.
+OVERLAP = int(_ov) if _ov else ((8 if ULTRA else 4) if DEVICE_KIND == "cuda" else 2)
 # "shifts" de Demucs (modo rápido): promedia varias pasadas desplazadas.
 SHIFTS = int(os.environ.get("STEM_DEMUCS_SHIFTS", "2" if HAS_GPU else "1"))
 # Longitud de bloque del modelo Mega. Su atención crece con el cuadrado del bloque:
@@ -632,6 +653,17 @@ class Runner:
         log.info("%s -> %s", model, sorted(result))
         return result
 
+    def run_model_part(self, model: str, inp: Path, out_sub: str, part: int, parts: int) -> dict[str, Path]:
+        """Como run_model, cuando una etapa ejecuta varios modelos seguidos: el avance
+        de la etapa va de 0 a 1 entre todos (no vuelve a 0 con cada modelo)."""
+        base = self.on_progress
+        if parts > 1:
+            self.on_progress = lambda f: base((part + f) / parts)
+        try:
+            return self.run_model(model, inp, out_sub)
+        finally:
+            self.on_progress = base
+
     def run_mega(self, inp: Path, stems: list[str], full: bool = False) -> dict[str, np.ndarray]:
         """Ejecuta MVSep Mega 53 (solo las pistas pedidas) y devuelve {instrumento: (n, 2)}."""
         m = _get_mega(self.model_dir, full=full)
@@ -919,6 +951,19 @@ def add_derived(final: dict[str, Path], keys, work_dir: Path) -> None:
         final[key] = write(work_dir / f"{key}.wav", total[:, channel:channel + 1])
 
 
+def _optional(run: Callable[[], Path], model: str) -> Path | None:
+    """Un modelo extra del promedio «ultra»: si falla (no se descargó, no carga), el
+    trabajo sigue con los demás. Una cancelación del usuario sí se deja pasar."""
+    try:
+        return run()
+    except Exception as error:
+        if type(error).__name__ == "JobCancelled" or _is_oom(error):
+            raise
+        log.warning("«ultra»: %s falló (%s); se sigue sin él.", model, error)
+        _free_memory()
+        return None
+
+
 def run_extras(r: "Runner", instrumental: Path, xdir: Path, n: int,
                names: list[str] | tuple | None = None) -> dict[str, Path]:
     """Instrumentos individuales extra con Mega 53 completo -> {clave: ruta}.
@@ -998,7 +1043,8 @@ def run_pipeline(
             w.pump(on_stage, on_progress)
 
     r = Runner(model_dir, work_dir, progress)
-    gpu2 = _second_gpu() if mode != "fast" else None
+    # «ultra» corre en una sola GPU grande (Modal): sin el reparto en dos de Kaggle.
+    gpu2 = _second_gpu() if mode != "fast" and not ULTRA else None
     final: dict[str, Path] = {}
 
     def stage(key: str):
@@ -1034,7 +1080,24 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
 
     def run_local(task: dict) -> dict[str, Path]:
         with stage(task["key"]):
+            if ULTRA and task["key"] == "karaoke":
+                return karaoke_ultra(Path(task["input"]))
             return r.run_model(task["model"], Path(task["input"]), task["out_sub"])
+
+    def karaoke_ultra(voices: Path) -> dict[str, Path]:
+        """Voz principal: promedio de los modelos karaoke; coros = voces − voz principal
+        (las dos suman exacto las voces)."""
+        leads = [r.run_model_part(M_KARAOKE, voices, "karaoke", 0, len(KARAOKE_ULTRA))["vocals"]]
+        for i, m in enumerate(KARAOKE_ULTRA[1:], start=1):
+            lead = _optional(lambda: r.run_model_part(m, voices, f"karaoke{i}", i, len(KARAOKE_ULTRA))["vocals"], m)
+            if lead is not None:
+                leads.append(lead)
+        v = read(voices)
+        lead = sum(_fit(read(p), len(v)) for p in leads) / len(leads)
+        out = {"vocals": write(work_dir / "lead_ens.wav", lead),
+               "instrumental": write(work_dir / "backing_ens.wav", v - lead)}
+        del v, lead
+        return out
 
     def join(worker: _GpuWorker) -> None:
         worker.wait(on_stage, on_progress)
@@ -1065,17 +1128,24 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
                 "input": str(input_wav), "out_sub": "vocals2"}])
             workers.append(vocals_worker)
         with stage("vocals"):
-            s = r.run_model(M_VOCALS, input_wav, "vocals")
+            models = VOCALS_ULTRA if ULTRA else ((M_VOCALS, M_VOCALS_2) if ensemble else (M_VOCALS,))
+            s = r.run_model_part(M_VOCALS, input_wav, "vocals", 0, len(models))
             vocals, instrumental = s["vocals"], s["instrumental"]
-            if ensemble:
-                v2 = None
-                if vocals_worker is not None:
-                    join(vocals_worker)
-                    v2 = vocals_worker.results.get("vocals2", {}).get("vocals")
-                if v2 is None:  # sin segunda GPU (o falló): aquí mismo
-                    v2 = r.run_model(M_VOCALS_2, input_wav, "vocals2")["vocals"]
+            if len(models) > 1:
+                outs = [vocals]
+                for i, m in enumerate(models[1:], start=1):
+                    v2 = None
+                    if m == M_VOCALS_2 and vocals_worker is not None:
+                        join(vocals_worker)
+                        v2 = vocals_worker.results.get("vocals2", {}).get("vocals")
+                    if v2 is None:  # sin segunda GPU (o falló): aquí mismo
+                        run = lambda: r.run_model_part(m, input_wav, f"vocals{i + 1}", i, len(models))["vocals"]
+                        # Los de «ultra» son un extra: si uno falla, se promedian los demás.
+                        v2 = _optional(run, m) if ULTRA and m not in (M_VOCALS, M_VOCALS_2) else run()
+                    if v2 is not None:
+                        outs.append(v2)
                 mix = read(input_wav)
-                avg = (_fit(read(vocals), len(mix)) + _fit(read(v2), len(mix))) * 0.5
+                avg = sum(_fit(read(p), len(mix)) for p in outs) / len(outs)
                 vocals = write(work_dir / "vocals_ens.wav", avg)
                 # Instrumental exacto: mezcla − voz promediada (las dos pistas suman la mezcla)
                 instrumental = write(work_dir / "instrumental_ens.wav", mix - avg)

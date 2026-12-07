@@ -2,8 +2,9 @@
 
 [Modal](https://modal.com) pone el separador en una GPU que **solo se paga mientras trabaja** (por segundos), **sin cola, sin pestañas abiertas y con un enlace fijo**: lo pegas una vez en LibreTracks y siempre funciona. Hace lo mismo que el cuaderno completo de Kaggle (`Separador_Voz_IA`): separa en pistas (con la voz de dos modelos promediada), analiza tempo, compás, tono y partes, y crea los anuncios IA de la voz guía. Además descarga de YouTube para LibreTracks en el móvil (audio o video), donde yt-dlp no puede correr.
 
-- **GPU:** H100 por defecto (la más rápida que vale la pena para esto, unas 6–8 veces una T4 de Kaggle) con 8 núcleos y 32 GB de memoria, y todos los modelos cargados a la vez. Misma calidad máxima que el cuaderno completo.
-- **Costo:** se descuenta de los créditos de tu cuenta de Modal: unos 0,20–0,30 USD por canción (paga solo los minutos que trabaja); un anuncio de voz, un par de centavos. Revisa tu saldo y pon un **límite de gasto** en *Settings → Billing* de modal.com.
+- **GPU:** H100 por defecto (la más rápida que vale la pena para esto, unas 6–8 veces una T4 de Kaggle) con 8 núcleos y 32 GB de memoria, y todos los modelos cargados a la vez.
+- **Calidad «ultra»** (más que el cuaderno de Kaggle): la voz se separa con 4 modelos y se promedian (los dos BS-Roformer de siempre, más BS-Roformer Resurrection y Mel-Roformer Big Beta 6X), voz principal y coros con 3 modelos karaoke, y las ventanas se solapan el doble. Cada modelo se equivoca en sitios distintos, así que el promedio quita ruidos y restos de una pista en otra (voz que queda en los instrumentos, instrumentos que se cuelan en la voz). Añade unos 2–3 minutos por canción. Para volver a la calidad del cuaderno: `SEPARADOR_CALIDAD=max bash modal/instalar.sh`.
+- **Costo:** se descuenta de los créditos de tu cuenta de Modal: unos 0,30–0,45 USD por canción con la calidad «ultra» (paga solo los minutos que trabaja); un anuncio de voz, un par de centavos. Revisa tu saldo y pon un **límite de gasto** en *Settings → Billing* de modal.com.
 - **Encendido:** la GPU se enciende sola cuando LibreTracks pide algo (la primera vez tarda 1–2 min) y al terminar de descargar la canción o el anuncio LibreTracks pregunta «¿Apagarlo?» (Apagar / Mantener encendido 15 min). Junto al enlace hay botones Encender y Apagar. Si nadie la apaga, se apaga sola a los 2 minutos sin uso.
 
 ## Instalarlo (una vez)
@@ -55,7 +56,7 @@ Cuando haya cambios en el separador:
 cd separador_secuencias_xyiye && git pull && bash modal/instalar.sh
 ```
 
-El enlace y la clave no cambian, y no vuelve a descargar los modelos.
+El enlace y la clave no cambian. Si la actualización trae modelos nuevos (como la calidad «ultra»), descarga solo esos (unos minutos, sin gastar GPU).
 
 ## Opciones
 

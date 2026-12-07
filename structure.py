@@ -250,6 +250,60 @@ def fix_double_time(beats: np.ndarray, logits: np.ndarray) -> np.ndarray:
     return beats[keep]
 
 
+WEAK_BEAT = 0.0          # logit: por debajo la IA no está segura de que ahí haya un pulso
+WEAK_GAP = 3             # dos tramos dudosos con tan pocos pulsos seguros en medio son uno
+
+
+def steady_weak_beats(beats: np.ndarray, logits: np.ndarray) -> np.ndarray:
+    """Donde la IA no está segura de los pulsos (una intro sin batería, un corte, el
+    final que se apaga) los pulsos que propone tiemblan, y seguirlos llenaba la regla de
+    marcas (98, 109, 110… en cinco pulsos). Ahí el click sigue parejo: con el tempo de lo
+    que suena justo después (o antes), y entre dos partes seguras, repartido por igual."""
+    n = len(beats)
+    if n < 8:
+        return beats
+    s = _strength(beats, logits)
+    med = np.array([np.median(s[max(0, i - 2):i + 3]) for i in range(n)])
+    weak = med < WEAK_BEAT
+    runs: list[list[int]] = []
+    for i in np.flatnonzero(weak):
+        if runs and i - runs[-1][1] <= WEAK_GAP + 1:
+            runs[-1][1] = int(i)
+        else:
+            runs.append([int(i), int(i)])
+    if not runs:
+        return beats
+    out = list(beats)
+
+    def period(lo: int, hi: int) -> float | None:
+        d = np.diff(beats[max(0, lo):min(n, hi)])
+        return float(np.median(d)) if len(d) >= 3 else None
+
+    # De atrás hacia adelante: así los índices de los tramos anteriores siguen valiendo.
+    for a, b in reversed(runs):
+        if a == 0 and b >= n - 1:
+            return beats  # toda la canción dudosa: mejor no tocar
+        if a == 0:  # comienzo: hacia atrás desde el primer pulso seguro
+            p = period(b + 1, b + 9)
+            if p is None:
+                continue
+            grid = beats[b + 1] - np.arange(b + 1, 0, -1) * p
+        elif b >= n - 1:  # final: hacia adelante desde el último pulso seguro
+            p = period(a - 8, a)
+            if p is None:
+                continue
+            grid = beats[a - 1] + np.arange(1, n - a + 1) * p
+        else:  # en medio: repartido por igual entre los dos pulsos seguros
+            p = period(a - 8, a) or period(b + 1, b + 9)
+            gap = beats[b + 1] - beats[a - 1]
+            count = max(1, int(round(gap / p))) if p else b - a + 2
+            grid = beats[a - 1] + np.arange(1, count) * (gap / count)
+        out[a:b + 1] = list(grid)
+        log.info("pulsos dudosos %.1f–%.1f s: click parejo", beats[a], beats[b])
+    res = np.array(out, float)
+    return res[res >= 0]
+
+
 def clean_beats(beats: np.ndarray) -> np.ndarray:
     """Pulsos sin tropiezos: dentro de cada tramo coherente, la rejilla local rellena
     los pulsos que faltan y descarta los de más; entre tramos (ritardandos, cortes)
@@ -339,6 +393,35 @@ def bar_lines(scores: np.ndarray, main: int = 4, penalty: float = ODD_BAR_PENALT
     return np.array(path[::-1])
 
 
+WEAK_DOWNBEAT = 2.0      # logit medio de los tiempos 1 de un tramo que no convence
+STRONG_DOWNBEAT = 3.0
+
+
+def rephase_weak_bars(bars: np.ndarray, scores: np.ndarray, main: int) -> np.ndarray:
+    """Un compás de otro largo (un 3/4 en un 4/4) justo donde los tiempos 1 pasan de
+    dudosos a claros no es un compás: es la IA que tenía el compás corrido un pulso en la
+    parte sin batería y se corrige al entrar ésta («Al Rey», Marcos Witt: el bombo cae en
+    el mismo sitio de principio a fin). Lo dudoso se cuenta hacia atrás desde lo claro."""
+    bars = np.asarray(bars, int)
+    for _ in range(8):
+        lengths = np.diff(bars)
+        fixed = False
+        for i in np.flatnonzero(lengths != main):
+            before = scores[bars[max(0, i - 3):i + 1]]
+            after = scores[bars[i + 1:i + 4]]
+            if len(after) == 0 or np.mean(before) >= WEAK_DOWNBEAT or np.mean(after) < STRONG_DOWNBEAT:
+                continue
+            anchor = int(bars[i + 1])
+            back = np.arange(anchor - main, -1, -main)[::-1]
+            log.info("compás de %d pulsos tras tiempos 1 dudosos: se cuenta hacia atrás", int(lengths[i]))
+            bars = np.concatenate([back, bars[i + 1:]]).astype(int)
+            fixed = True
+            break
+        if not fixed:
+            break
+    return bars
+
+
 def _fit_segment(beats: np.ndarray, b0: int, b1: int, anchor: float | None,
                  per_quarter: float = 1.0) -> tuple[float, float, float, float]:
     """Rejilla de tempo constante para los pulsos b0..b1 por mínimos cuadrados (todos los
@@ -388,8 +471,13 @@ def _fit_segment(beats: np.ndarray, b0: int, b1: int, anchor: float | None,
     return best
 
 
+PER_BEAT_CONFIDENCE = 3.0  # logit mínimo de un compás para seguirlo pulso a pulso
+PER_BEAT_CHANGE = 0.08     # ...y solo si un pulso cambia esto (un frenazo, un calderón; no un redoble apurado)
+
+
 def follow_segments(beats: np.ndarray, bars: np.ndarray, tol: float = TEMPO_TOLERANCE,
-                    per_quarter: float = 1.0, exact: np.ndarray | None = None) -> list[tuple]:
+                    per_quarter: float = 1.0, exact: np.ndarray | None = None,
+                    strength: np.ndarray | None = None) -> list[tuple]:
     """Tramos de tempo constante entre líneas de compás, lo más largos posible, con todos
     sus pulsos a menos de `tol` de la rejilla; cada tramo empieza donde acaba el anterior
     (sin saltos de fase). Si ni un compás solo cabe (un ritardando, un frenazo), ese
@@ -412,8 +500,12 @@ def follow_segments(beats: np.ndarray, bars: np.ndarray, tol: float = TEMPO_TOLE
                 break
         b0, b1 = ends[s], ends[best]
         t0, spb, _, err = fit
-        # Un pulso suelto desviado no vale una marca; un compás que cambia de tempo por dentro sí.
-        if best == s + 1 and err > 2 * tol:
+        # Un pulso suelto desviado no vale una marca; un compás que cambia de tempo por dentro
+        # sí, si la IA está segura de esos pulsos (si no, es su temblor: un tempo para el compás).
+        sure = strength is None or float(np.min(strength[b0:b1 + 1])) >= PER_BEAT_CONFIDENCE
+        steps = np.diff(beats[b0:b1 + 1])
+        big = len(steps) > 1 and float(np.max(np.abs(steps / np.median(steps) - 1))) > PER_BEAT_CHANGE
+        if best == s + 1 and err > 2 * tol and sure and big:
             cur = beats[b0] if anchor is None else anchor
             for k in range(b0, b1):
                 out.append((float(cur), 60.0 / (beats[k + 1] - cur), k, k + 1))
@@ -579,7 +671,8 @@ def _grid_time(segs: list[tuple], idx: int) -> float:
     return float("nan")
 
 
-def libretracks_markers(beats: np.ndarray, bars: np.ndarray, tol: float = TEMPO_TOLERANCE, denom: int = 4) -> dict:
+def libretracks_markers(beats: np.ndarray, bars: np.ndarray, tol: float = TEMPO_TOLERANCE, denom: int = 4,
+                        beat_logits: np.ndarray | None = None) -> dict:
     """Marcas de tempo y de compás con las reglas de LibreTracks.
 
     Al importar un paquete, LibreTracks descarta una marca de compás igual a la que ya
@@ -591,7 +684,8 @@ def libretracks_markers(beats: np.ndarray, bars: np.ndarray, tol: float = TEMPO_
     cuenta el BPM en negras y su metrónomo suena en la figura del denominador."""
     per_quarter = denom / 4.0
     beats, bars, exact = regularize(np.asarray(beats, float), np.asarray(bars), per_quarter)
-    segs = follow_segments(beats, bars, tol, per_quarter, exact)
+    strength = _strength(beats, beat_logits) if beat_logits is not None else None
+    segs = follow_segments(beats, bars, tol, per_quarter, exact, strength)
     lengths = np.diff(bars)
     first = segs[0][0]
     first_len = int(lengths[0]) if len(lengths) else 4
@@ -600,7 +694,17 @@ def libretracks_markers(beats: np.ndarray, bars: np.ndarray, tol: float = TEMPO_
     if first > SNAP_TO_START:
         spb = 60.0 / segs[0][1]
         n = int(round(first / spb))
-        if n >= 1:
+        if n > first_len:
+            # Mucho antes del primer tiempo 1 (aplausos, una intro libre): compases enteros
+            # hasta él, y si sobran pulsos, un compás de entrada con ellos (no un «18/4»).
+            tempo.append({"start": 0.0, "bpm": 60.0 * n / first})
+            rest = n % first_len
+            if rest:
+                sig.append({"start": 0.0, "signature": f"{rest}/{denom}"})
+                sig.append({"start": first * rest / n, "signature": f"{first_len}/{denom}"})
+            else:
+                sig.append({"start": 0.0, "signature": f"{first_len}/{denom}"})
+        elif n >= 1:
             # anacrusa de n pulsos, con el tempo justo para que caigan con la música
             tempo.append({"start": 0.0, "bpm": 60.0 * n / first})
             sig.append({"start": 0.0, "signature": f"{n}/{denom}"})
@@ -852,10 +956,12 @@ def beat_grid(mix_path: Path, device: str) -> BeatGrid:
     beat_logits, down_logits = beat_activations(mix_path, device)
     raw, _ = dbn_beats(beat_logits, down_logits)
     beats = clean_beats(fix_double_time(refine(raw, beat_logits), beat_logits))
+    beats = steady_weak_beats(beats, beat_logits)
     scores = downbeat_scores(beats, down_logits)
     main, denom = estimate_meter(scores)
     log.info("compás principal: %d/%d", main, denom)
-    return BeatGrid(beat_logits, down_logits, beats, bar_lines(scores, main=main), main, denom)
+    bars = rephase_weak_bars(bar_lines(scores, main=main), scores, main)
+    return BeatGrid(beat_logits, down_logits, beats, bars, main, denom)
 
 
 def lock_to_click(grid: BeatGrid, click_times: np.ndarray, max_gap: float = 0.06) -> BeatGrid:
@@ -888,7 +994,7 @@ def _main_bpm(tempo: list[dict], duration: float) -> float:
 def summarize(grid: BeatGrid, parts: list[dict], stems: dict[str, Path], duration: float) -> dict:
     """Marcas de tempo, compás, partes y tono a partir de los pulsos y las partes."""
     beats, bars = grid.beats, grid.bars
-    marks = libretracks_markers(beats, bars, denom=grid.denom)
+    marks = libretracks_markers(beats, bars, denom=grid.denom, beat_logits=grid.beat_logits)
     bar_times = marks["bar_times"]  # tiempos 1 del metrónomo: ahí van las partes
     sections = section_markers(parts, bar_times, beats)
     try:

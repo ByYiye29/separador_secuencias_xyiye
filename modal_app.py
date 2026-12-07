@@ -1,0 +1,105 @@
+"""El separador en Modal (modal.com): GPU por segundos, sin cola ni pestañas abiertas,
+con un enlace FIJO para LibreTracks. Separa, analiza tempo/compás/tono/partes y crea
+anuncios de la voz guía con IA, igual que los cuadernos de Kaggle.
+
+Instalación (una vez, desde tu computadora; lo hace modal/instalar.sh):
+    python3 -m pip install --user modal
+    python3 -m modal setup                       # inicia sesión en tu cuenta de Modal
+    python3 -m modal secret create separador STEM_API_TOKEN=<clave>
+    python3 -m modal run modal_app.py::descargar # modelos al volumen (una vez, ~10 min)
+    python3 -m modal deploy modal_app.py         # da el enlace https://…modal.run
+
+En LibreTracks se pega `https://<tu-enlace>.modal.run/?token=<clave>`.
+
+GPU: A10G por defecto (≈2–3 veces una T4 de Kaggle). Para otra, al desplegar:
+    SEPARADOR_GPU=A100 python3 -m modal deploy modal_app.py
+Solo se paga mientras la GPU está encendida: se apaga sola tras unos minutos sin uso.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import modal
+
+HERE = Path(__file__).resolve().parent
+GPU = os.environ.get("SEPARADOR_GPU", "A10G")
+# Minutos encendida sin peticiones antes de apagarse (se paga mientras está encendida).
+IDLE_MINUTES = int(os.environ.get("SEPARADOR_MINUTOS_ENCENDIDA", "5"))
+
+app = modal.App("separador")
+# Modelos (≈7 GB): se descargan una vez y quedan en tu cuenta.
+models = modal.Volume.from_name("separador-modelos", create_if_missing=True)
+
+ENV = {
+    "STEM_MODEL_DIR": "/models/separador",
+    "HF_HOME": "/models/hf",                    # All-In-One, F5-TTS, Whisper
+    "TORCH_HOME": "/models/torch",              # Beat This!
+    "CACHED_PATH_CACHE_ROOT": "/models/cached_path",
+    "STEM_DATA_DIR": "/tmp/separador-data",     # trabajos: duran lo que la máquina esté encendida
+    "STEM_STRUCTURE": "1",                      # tempo, compás, tono y partes en el paquete
+    "STEM_VOICE_CUES": "1",                     # anuncios de la voz guía con IA
+    "STEM_VOICE_PYTHON": "/opt/f5env/bin/python",
+    "STEM_CORS_ORIGINS": "*",                   # LibreTracks (protegido por la clave)
+    "STEM_OPEN_LIBRETRACKS": "0",
+    "STEM_CACHE_MODELS": "0",
+    "STEM_MULTI_GPU": "0",
+    # Voz de dos modelos gemelos promediada, como el cuaderno completo en Kaggle (allí va en la
+    # segunda GPU; aquí añade 1–2 min con una sola). "0" para ir más rápido.
+    "STEM_VOCALS_ENSEMBLE": os.environ.get("SEPARADOR_VOZ_DOBLE", "1"),
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    "PYTHONUNBUFFERED": "1",
+}
+
+image = (
+    modal.Image.debian_slim(python_version="3.11")
+    .apt_install("ffmpeg", "git")
+    .pip_install(
+        "torch", "torchaudio", "audio-separator[gpu]", "fastapi", "uvicorn[standard]", "python-multipart",
+        "numpy", "soundfile", "audioread", "librosa", "soxr", "pyyaml", "requests",
+        "beat-this", "all-in-one-infer",
+    )
+    # Voz IA (F5-TTS + Whisper) en su propio entorno, que ve el PyTorch de arriba: sus
+    # dependencias no cambian las del separador (como en los cuadernos).
+    .run_commands(
+        "python -m venv --system-site-packages /opt/f5env",
+        "/opt/f5env/bin/python -m pip install -q f5-tts faster-whisper",
+    )
+    .env(ENV)
+    .add_local_dir(
+        str(HERE), remote_path="/app",
+        ignore=["models", "data", ".git", "__pycache__", "*.pyc", ".venv", "colab", "clients", "docs"],
+    )
+)
+
+
+@app.function(image=image, volumes={"/models": models}, timeout=3 * 3600)
+def descargar():
+    """Descarga todos los modelos al volumen (una vez; sin GPU, no gasta GPU)."""
+    env = {**os.environ}
+    subprocess.run([sys.executable, "download_models.py"], cwd="/app", check=True, env=env)
+    subprocess.run(["/opt/f5env/bin/python", "voice_cues.py", "--download", "es", "en"],
+                   cwd="/app", check=True, env=env)
+    models.commit()
+    print("Modelos listos en el volumen «separador-modelos».")
+
+
+@app.function(
+    image=image,
+    gpu=GPU,
+    volumes={"/models": models},
+    secrets=[modal.Secret.from_name("separador")],
+    timeout=3600,
+    scaledown_window=IDLE_MINUTES * 60,
+    # Una sola máquina: los trabajos viven en su memoria y LibreTracks pregunta por ellos.
+    max_containers=1,
+)
+@modal.concurrent(max_inputs=64)
+@modal.asgi_app()
+def web():
+    os.chdir("/app")
+    sys.path.insert(0, "/app")
+    from app import app as separador  # la misma API que en los cuadernos
+    return separador

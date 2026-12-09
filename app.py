@@ -1077,6 +1077,37 @@ def _is_media_url(url: str) -> bool:
     return all(_public_ip(a.split("%")[0]) for a in addresses)
 
 
+def _yt_run(cmd: list[str], meta: dict, video: bool) -> tuple[int, Path | None, str]:
+    """Corre yt-dlp mostrando el avance; devuelve (código, archivo, errores)."""
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    path = None
+    for line in proc.stdout:
+        line = line.strip()
+        if line.startswith("LTPROG"):
+            try:
+                meta["progress"] = round(float(line[6:].strip().rstrip("%")) / 100 * (1.0 if video else 0.85), 3)
+            except ValueError:
+                pass
+        elif line.startswith("LTTITLE "):
+            meta["title"] = line[8:].strip()
+        elif line.startswith("LTFILE "):
+            path = Path(line[7:].strip())
+    err = proc.stderr.read()
+    proc.wait()
+    return proc.returncode, path, err
+
+
+def _yt_needs_login(err: str) -> bool:
+    low = err.lower()
+    return any(k in low for k in ("login", "log in", "sign in", "cookies", "private",
+                                  "requested content is not available"))
+
+
+def _yt_bot_check(url: str, err: str) -> bool:
+    low = err.lower()
+    return _is_youtube(url) and ("confirm you" in low or "not a bot" in low)
+
+
 def _run_youtube(yid: str) -> None:
     meta = _yt[yid]
     out = YOUTUBE / yid
@@ -1095,28 +1126,24 @@ def _run_youtube(yid: str) -> None:
     cmd.append(meta["url"])
     try:
         meta.update(status="running", started_at=time.time(), stage="download")
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        path = None
-        for line in proc.stdout:
-            line = line.strip()
-            if line.startswith("LTPROG"):
-                try:
-                    meta["progress"] = round(float(line[6:].strip().rstrip("%")) / 100 * (1.0 if video else 0.85), 3)
-                except ValueError:
-                    pass
-            elif line.startswith("LTTITLE "):
-                meta["title"] = line[8:].strip()
-            elif line.startswith("LTFILE "):
-                path = Path(line[7:].strip())
-        err = proc.stderr.read()
-        proc.wait()
-        if proc.returncode != 0 or not path or not path.exists():
-            last = next((l for l in reversed(err.splitlines()) if l.strip()), "") or f"código {proc.returncode}"
-            low = err.lower()
-            if _is_youtube(meta["url"]) and ("confirm you" in low or "not a bot" in low):
+        code, path, err = _yt_run(cmd, meta, video)
+        if code != 0 or not path or not path.exists():
+            # TikTok y otras redes rechazan (403) a quien no parece un navegador: otra vez
+            # haciéndose pasar por Chrome (necesita curl_cffi, que trae la imagen de Modal).
+            if not _yt_needs_login(err) and not _yt_bot_check(meta["url"], err):
+                log.info("YouTube %s: reintento como navegador", yid)
+                meta.update(progress=0.0)
+                code2, path2, err2 = _yt_run(cmd[:-1] + ["--impersonate", "chrome", cmd[-1]], meta, video)
+                if code2 == 0 and path2 and path2.exists():
+                    code, path, err = code2, path2, err2
+                elif "impersonate target" not in err2.lower():
+                    code, path, err = code2, path2, err2
+        if code != 0 or not path or not path.exists():
+            last = next((l for l in reversed(err.splitlines()) if l.strip()), "") or f"código {code}"
+            if _yt_bot_check(meta["url"], err):
                 last = ("YouTube bloqueó la descarga desde el servidor (pide confirmar que no es un robot). "
                         "Prueba más tarde o descárgala desde la computadora.")
-            elif any(k in low for k in ("login", "log in", "sign in", "cookies", "private", "requested content is not available")):
+            elif _yt_needs_login(err):
                 # LibreTracks reconoce este comienzo y explica que esa red pide sesión.
                 last = ("login required: esta publicación pide iniciar sesión (o es privada). Desde el "
                         "celular solo se pueden bajar publicaciones públicas; en la computadora, elige tu navegador.")

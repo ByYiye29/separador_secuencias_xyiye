@@ -27,9 +27,9 @@ subir_claves
 MI_CLAVE="$(grep '^Yo:' "$CLAVES_FILE" | head -1 | cut -d: -f2-)"
 [ -z "$MI_CLAVE" ] && MI_CLAVE="$(head -1 "$CLAVES_FILE" | cut -d: -f2-)"
 
-# Sube cuando cambian los modelos (2: calidad «ultra»): así una actualización baja solo
-# los que faltan, sin repetir los que ya están.
-MODELOS_VERSION=2
+# Sube cuando cambian los modelos (2: calidad «ultra»; 3: anti-bleed): así una actualización
+# baja solo los que faltan, sin repetir los que ya están. (LibreTracks lee este número.)
+MODELOS_VERSION=3
 echo "▶ 4/5 Modelos (≈7 GB la primera vez, 10–20 min; en una actualización solo los nuevos; sin gastar GPU)"
 if [ "${DESCARGAR:-0}" = "1" ] || [ "$(head -1 "$HOME/.separador_modal_modelos" 2>/dev/null)" != "v$MODELOS_VERSION" ]; then
   $MODAL run modal_app.py::descargar

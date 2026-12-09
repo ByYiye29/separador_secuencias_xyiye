@@ -22,7 +22,7 @@ for m in (sp.M_VOCALS, *extra, sp.M_KARAOKE, sp.M_SW6, sp.M_DRUMSEP):
     s = Separator(log_level=logging.WARNING, model_file_dir=str(MODELS), output_dir=str(MODELS / "_tmp"))
     s.load_model(model_filename=m)
 if sp.ULTRA:  # calidad «ultra» (Modal): los modelos que se promedian (los que ya están no se bajan otra vez)
-    for m in (*sp.VOCALS_ULTRA[2:], *sp.KARAOKE_ULTRA[1:]):
+    for m in (*sp.VOCALS_ULTRA[2:], *sp.KARAOKE_ULTRA[1:], sp.M_BLEED):
         print(f"→ {m} («ultra»)")
         for intento in range(3):  # son grandes (hasta 1,7 GB): una descarga cortada se repite
             try:

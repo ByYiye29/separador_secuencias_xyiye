@@ -71,6 +71,15 @@ VOCALS_ULTRA = (
     "bs_roformer_vocals_resurrection_unwa.ckpt",  # BS-Roformer Resurrection (unwa)
     "melband_roformer_big_beta6x.ckpt",           # Mel-Roformer Big Beta 6X (unwa)
 )
+# Quita la voz que queda en el instrumental antes de separar los instrumentos (unwa/97chris).
+M_BLEED = "mel_band_roformer_bleed_suppressor_v1.ckpt"
+# Bajo/guitarra/piano: BS-Roformer-SW y Mega promediados (SW pesa más: es el mejor en estos).
+SW_WEIGHT = 2.0 / 3.0
+# Limpieza de silencios: en una pista, lo que suena este tanto por debajo de su nivel
+# fuerte es resto de otros instrumentos (bleed): de -45 dB hacia abajo se va bajando y
+# a -60 dB ya no queda. Va a «Efectos y ambiente»: la suma sigue siendo la mezcla exacta.
+CLEAN_FULL_DB = float(os.environ.get("STEM_CLEAN_FULL_DB", "-45"))
+CLEAN_ZERO_DB = float(os.environ.get("STEM_CLEAN_ZERO_DB", "-60"))
 KARAOKE_ULTRA = (
     M_KARAOKE,                                    # Mel-Roformer karaoke aufr33/viperx
     "mel_band_roformer_karaoke_gabox_v2.ckpt",
@@ -951,6 +960,38 @@ def add_derived(final: dict[str, Path], keys, work_dir: Path) -> None:
         final[key] = write(work_dir / f"{key}.wav", total[:, channel:channel + 1])
 
 
+def clean_silences(x: np.ndarray, sr: int = 44100) -> np.ndarray:
+    """La pista sin lo que suena muy por debajo de su propio nivel fuerte (de
+    CLEAN_FULL_DB a CLEAN_ZERO_DB respecto a su 99 %): el resto de otros
+    instrumentos que queda donde este no toca. Sube rápido (5 ms: no se come
+    ataques) y baja despacio (150 ms: respeta las colas)."""
+    hop = 512
+    mono = np.abs(x).mean(axis=1) if x.ndim > 1 else np.abs(x)
+    frames = len(mono) // hop
+    if frames < 8:
+        return x
+    rms = np.sqrt(np.mean(np.square(mono[:frames * hop].reshape(frames, hop)), axis=1) + 1e-20)
+    level = 20 * np.log10(rms)
+    loud = np.percentile(level, 99)
+    if loud < -70:  # pista casi vacía: se deja como está (el filtro de silenciosas decide)
+        return x
+    rel = level - loud
+    gain_db = np.interp(rel, [CLEAN_ZERO_DB, CLEAN_FULL_DB], [-80.0, 0.0])
+    gain = 10 ** (gain_db / 20)
+    # Suavizado: sube casi al instante, baja en ~150 ms.
+    rel_coef = np.exp(-hop / (0.150 * sr))
+    smooth = np.empty_like(gain)
+    g = gain[0]
+    for i, v in enumerate(gain):
+        g = v if v > g else rel_coef * g + (1 - rel_coef) * v
+        smooth[i] = g
+    # Medio marco antes: el ataque llega con la ganancia ya abierta.
+    smooth = np.maximum(smooth, np.concatenate([smooth[1:], smooth[-1:]]))
+    t_frames = (np.arange(frames) + 0.5) * hop
+    per_sample = np.interp(np.arange(len(x)), t_frames, smooth).astype(np.float32)
+    return x * (per_sample[:, None] if x.ndim > 1 else per_sample)
+
+
 def _optional(run: Callable[[], Path], model: str) -> Path | None:
     """Un modelo extra del promedio «ultra»: si falla (no se descargó, no carga), el
     trabajo sigue con los demás. Una cancelación del usuario sí se deja pasar."""
@@ -1150,6 +1191,17 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
                 # Instrumental exacto: mezcla − voz promediada (las dos pistas suman la mezcla)
                 instrumental = write(work_dir / "instrumental_ens.wav", mix - avg)
                 del mix, avg
+        # Lo que oyen los modelos de instrumentos: el instrumental sin restos de voz. Lo
+        # quitado (voz que se coló) acaba en «Efectos y ambiente», que se calcula sobre el
+        # instrumental exacto: la suma de las pistas sigue siendo la mezcla.
+        models_in = instrumental
+        if ULTRA and plan.full:
+            with stage("vocals"):
+                cleaned = _optional(
+                    lambda: r.run_model(M_BLEED, instrumental, "debleed").get("instrumental"), M_BLEED)
+                if cleaned is not None:
+                    models_in = write(work_dir / "instrumental_clean.wav",
+                                      _fit(read(cleaned), len(read(instrumental))))
         if plan.split_vocals:
             v = read(vocals)
             silent = float(np.sqrt(np.mean(v ** 2))) < 10 ** (-55 / 20)
@@ -1166,7 +1218,7 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
                                "input": str(vocals), "out_sub": "karaoke"})
         if plan.full and plan.sw6:
             side_tasks.append({"key": "sw6", "kind": "model", "model": M_SW6,
-                               "input": str(instrumental), "out_sub": "sw6"})
+                               "input": str(models_in), "out_sub": "sw6"})
         if gpu2 is not None and plan.full and side_tasks:
             side_worker = _GpuWorker(gpu2, model_dir, work_dir, side_tasks)
             workers.append(side_worker)
@@ -1199,10 +1251,15 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
         # 4. Percusión y desglose de "otros" con MVSep Mega 53 ---------------
         mfinal: dict[str, Path] = {}
         mega_names = list(MEGA_STEMS_MAX if plan.mega_stems is None else plan.mega_stems)
+        mega_bgp: dict[str, np.ndarray] = {}
+        if ULTRA and mode != "fast" and plan.sw6:
+            mega_names = sorted(set(mega_names) | {"bass", "guitar", "piano"})
         if mode == "fast" or mega_names:
             with stage("mega") if mode != "fast" else nullcontext():
                 if mode != "fast":
-                    mg = r.run_mega(instrumental, mega_names)
+                    mg = r.run_mega(models_in, mega_names)
+                    if ULTRA:
+                        mega_bgp = {k: _fit(mg[k], n) for k in ("bass", "guitar", "piano") if k in mg}
                 for key, name in MEGA_DIRECT.items():
                     if name in mg:
                         mfinal[key] = write(mdir / f"{key}.wav", _fit(mg[name], n))
@@ -1221,6 +1278,12 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
                     side_res[task["key"]] = run_local(task)
             apply_side()
         final.update(mfinal)
+        # Bajo, guitarra y piano: dos modelos promediados (cada uno se equivoca en sitios distintos).
+        for k, other in mega_bgp.items():
+            if k in final:
+                mixd = SW_WEIGHT * _fit(read(final[k]), n) + (1 - SW_WEIGHT) * other
+                final[k] = write(work_dir / f"{k}_ens.wav", mixd)
+        mega_bgp = {}
 
         if plan.drums:
             # Con dos GPU, los instrumentos extra van en la segunda mientras esta divide la batería.
@@ -1237,7 +1300,7 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
             # la batería aunque Mega no la reconozca (pasó en una canción real: bombo y
             # caja acababan en "Efectos"). Lo que DrumSep no reconoce como batería queda
             # en "Efectos y ambiente".
-            rest = _fit(read(instrumental), n)
+            rest = _fit(read(models_in), n)
             for k, p in final.items():
                 if k not in VOCAL_KEYS and k != "_instrumental":
                     rest = rest - _fit(read(p), n)
@@ -1255,7 +1318,21 @@ def _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, pla
 
             # 6. Efectos y ambiente = lo que ninguna pista explica ------------
             inst = read(instrumental)
-            acc = np.zeros_like(inst)
+            vocal_residue = np.zeros_like(inst)
+            if ULTRA:
+                # Restos de otros instrumentos en los silencios de cada pista: a «Efectos».
+                # (Lo quitado a un instrumento ya cae ahí solo, porque «Efectos» es el
+                # instrumental menos los instrumentos; lo quitado a las voces se suma.)
+                for k in list(final):
+                    if k == "_instrumental":
+                        continue
+                    x = _fit(read(final[k]), len(inst))
+                    kept = clean_silences(x)
+                    if k in VOCAL_KEYS:
+                        vocal_residue += x - kept
+                    final[k] = write(work_dir / f"{k}_clean.wav", kept)
+                    del x, kept
+            acc = -vocal_residue
             for k, p in final.items():
                 if k in VOCAL_KEYS or k == "_instrumental":
                     continue

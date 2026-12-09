@@ -927,7 +927,7 @@ def info(request: Request):
         # Anuncios IA de la voz guía de LibreTracks (POST /api/v1/voice-cues)
         "voice_cues": {"enabled": VOICE_CUES, "languages": ["es", "en"], "max_chars": 80},
         # YouTube en el separador (para el móvil, donde yt-dlp no corre)
-        "youtube": {"enabled": bool(YT_DLP)},
+        "youtube": {"enabled": bool(YT_DLP), "any_site": True},
         # «Analizar canción» de LibreTracks con la misma IA que al separar (POST /api/v1/structure)
         "structure": {"enabled": STRUCTURE_DEFAULT},
         "modes": [
@@ -1033,6 +1033,7 @@ YT_DLP = shutil.which("yt-dlp")
 YOUTUBE = DATA / "youtube"
 _yt: dict[str, dict] = {}
 _YT_HOSTS = ("youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be")
+_PRIVATE_SUFFIXES = (".local", ".localhost", ".internal", ".lan", ".home", ".intranet", ".corp")
 
 
 def _is_youtube(url: str) -> bool:
@@ -1045,6 +1046,37 @@ def _is_youtube(url: str) -> bool:
     return u.scheme in ("http", "https") and host in _YT_HOSTS
 
 
+def _public_ip(text: str) -> bool:
+    import ipaddress
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return True  # no es una IP: es un nombre
+    return ip.is_global and not ip.is_multicast
+
+
+def _is_media_url(url: str) -> bool:
+    """Un enlace público http(s) de cualquier red que yt-dlp sepa bajar (YouTube, TikTok,
+    Instagram, Facebook, X, SoundCloud, Vimeo…). Nunca una dirección interna: el servidor
+    no debe servir para leer cosas de su propia red. Se mira también a qué IP apunta."""
+    import socket
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(url.strip())
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower().rstrip(".")
+    if u.scheme not in ("http", "https") or not host or "." not in host:
+        return False
+    if host == "localhost" or host.endswith(_PRIVATE_SUFFIXES) or not _public_ip(host):
+        return False
+    try:
+        addresses = {info[4][0] for info in socket.getaddrinfo(host, None)}
+    except OSError:
+        return True  # no resuelve aquí: yt-dlp dirá que no existe
+    return all(_public_ip(a.split("%")[0]) for a in addresses)
+
+
 def _run_youtube(yid: str) -> None:
     meta = _yt[yid]
     out = YOUTUBE / yid
@@ -1052,8 +1084,9 @@ def _run_youtube(yid: str) -> None:
     video = meta["kind"] == "video"
     h = meta["height"]
     fmt = (f"bv*[height<={h}][vcodec^=avc1]+ba[ext=m4a]/bv*[height<={h}]+ba[ext=m4a]/bv*[height<={h}]+ba/"
-           f"b[height<={h}]/b") if video else "bestaudio[ext=m4a]/bestaudio"
-    cmd = [YT_DLP, "--no-playlist", "--no-warnings", "--newline", "-f", fmt,
+           f"b[height<={h}]/b") if video else "bestaudio[ext=m4a]/bestaudio/best[ext=mp4]/best"
+    # TikTok y otras redes no tienen pista de audio aparte: el video entero y luego solo su audio.
+    cmd = [YT_DLP, "--no-playlist", "--playlist-items", "1", "--no-warnings", "--newline", "-f", fmt,
            "--progress-template", "download:LTPROG %(progress._percent_str)s",
            "--print", "before_dl:LTTITLE %(title)s", "--print", "after_move:LTFILE %(filepath)s",
            "-o", str(out / "%(id)s.%(ext)s")]
@@ -1079,10 +1112,25 @@ def _run_youtube(yid: str) -> None:
         proc.wait()
         if proc.returncode != 0 or not path or not path.exists():
             last = next((l for l in reversed(err.splitlines()) if l.strip()), "") or f"código {proc.returncode}"
-            if "confirm you" in err.lower() or "sign in" in err.lower():
+            low = err.lower()
+            if _is_youtube(meta["url"]) and ("confirm you" in low or "not a bot" in low):
                 last = ("YouTube bloqueó la descarga desde el servidor (pide confirmar que no es un robot). "
                         "Prueba más tarde o descárgala desde la computadora.")
+            elif any(k in low for k in ("login", "log in", "sign in", "cookies", "private", "requested content is not available")):
+                # LibreTracks reconoce este comienzo y explica que esa red pide sesión.
+                last = ("login required: esta publicación pide iniciar sesión (o es privada). Desde el "
+                        "celular solo se pueden bajar publicaciones públicas; en la computadora, elige tu navegador.")
             raise RuntimeError(last)
+        if not video:
+            # Si llegó el video completo (TikTok…), se queda solo con el audio.
+            if path.suffix.lower() in (".mp4", ".webm", ".mov", ".mkv") and not meta.get("wav"):
+                audio = path.with_suffix(".m4a")
+                try:
+                    ffmpeg("-y", "-i", str(path), "-vn", "-c:a", "copy", str(audio))
+                except Exception:  # un audio que no cabe en .m4a tal cual: AAC de alta calidad
+                    ffmpeg("-y", "-i", str(path), "-vn", "-c:a", "aac", "-b:a", "256k", str(audio))
+                path.unlink(missing_ok=True)
+                path = audio
         title = safe_name(meta.get("title") or path.stem)
         if not video and meta.get("wav"):
             meta.update(stage="convert", progress=0.9)
@@ -1104,13 +1152,14 @@ def _run_youtube(yid: str) -> None:
 
 
 @api.post("/youtube", tags=["YouTube"],
-          summary="Descargar de YouTube en el separador (para el móvil): audio (WAV o el original) o video MP4")
+          summary="Descargar de YouTube, TikTok, Instagram, Facebook, X, SoundCloud, Vimeo… en el separador "
+                  "(para el móvil): audio (WAV o el original) o video MP4. Solo enlaces públicos.")
 def create_youtube(url: str = Form(...), kind: Literal["audio", "video"] = Form("audio"),
                    height: int = Form(1080), wav: bool = Form(True)):
     if not YT_DLP:
         raise HTTPException(404, "Este separador no descarga de YouTube (usa el de Modal)")
-    if not _is_youtube(url):
-        raise HTTPException(422, "Eso no parece un enlace de YouTube")
+    if not _is_media_url(url):
+        raise HTTPException(422, "Eso no parece un enlace público (http/https) de una red de videos o música")
     yid = uuid.uuid4().hex[:12]
     _yt[yid] = {"id": yid, "url": url.strip(), "kind": kind, "height": max(144, min(int(height), 4320)),
                 "wav": bool(wav), "status": "queued", "progress": 0.0, "stage": "queued", "title": "",

@@ -100,6 +100,7 @@ GROUPS = [
     {"key": "drums", "label": "Batería"},
     {"key": "percussion", "label": "Percusión"},
     {"key": "fx", "label": "Efectos y ambiente"},
+    {"key": "guide", "label": "Click y guía"},
 ]
 
 STEMS = {
@@ -125,6 +126,8 @@ STEMS = {
     "congas":         ("Congas y bongós", "percussion", "#e8590c"),
     "perc_other":     ("Otras percusiones", "percussion", "#f783ac"),
     "fx":             ("Efectos y ambiente", "fx", "#adb5bd"),
+    # Solo si la grabación lo trae (un cover, un video en vivo): el metrónomo que se coló.
+    "click":          ("Click grabado", "guide", "#ced4da"),
     # Derivadas (solo si se piden): canales de otras pistas, en mono
     "overhead_l":     ("Overhead L", "drums", "#91a7ff"),
     "overhead_r":     ("Overhead R", "drums", "#91a7ff"),
@@ -147,6 +150,7 @@ HINTS = {
     "brass": "trompeta, trombón, trompa, tuba",
     "woodwind": "flauta, saxo, clarinete, oboe…",
     "perc_other": "shakers, cencerro, palmas, güiro… (lo que no tiene modelo propio)",
+    "click": "el metrónomo que se oía en la grabación (sale solo si lo hay)",
     "fx": "FX, ruidos, ambiente y todo lo que no encaja en otra pista",
     "other": "sintes, cuerdas, vientos, percusión, FX…",
     "overhead_l": "platos (ride + crash), canal izquierdo, en mono",
@@ -178,13 +182,14 @@ LABELS_EN = {
     "kick": "Kick", "snare": "Snare", "toms": "Toms", "hihat": "Hi-Hat", "ride": "Ride", "crash": "Crash",
     "tambourine": "Tambourine", "congas": "Congas & Bongos", "perc_other": "Other Percussion",
     "fx": "FX & Ambience",
+    "click": "Recorded click",
     "overhead_l": "Overhead L", "overhead_r": "Overhead R", "guitar_l": "Guitar L", "guitar_r": "Guitar R",
 }
 
 # Qué pistas ofrece cada modo (en rápido las voces salen juntas)
 MODE_STEMS = {
-    "max": [k for k in STEMS if k not in ("vocals", "other") and k not in DERIVED],
-    "fast": [k for k in STEMS if k not in ("lead_vocals", "backing_vocals", "other") and k not in DERIVED],
+    "max": [k for k in STEMS if k not in ("vocals", "other", "click") and k not in DERIVED],
+    "fast": [k for k in STEMS if k not in ("lead_vocals", "backing_vocals", "other", "click") and k not in DERIVED],
 }
 # Lo que se puede pedir explícitamente en cada modo (incluye las derivadas)
 MODE_ALLOWED = {m: v + list(DERIVED) for m, v in MODE_STEMS.items()}
@@ -353,6 +358,7 @@ class Plan:
     extras_names: tuple | None = None  # instrumentos extra elegidos (None = todos)
     derived: tuple = ()                # pistas derivadas pedidas (overhead L/R, guitarra L/R)
     structure: bool = False            # tempo, compás, tono y partes para LibreTracks (structure.py)
+    click: bool = False                # buscar y sacar un click grabado (clicks.py)
 
 
 VOCAL_KEYS = {"vocals", "lead_vocals", "backing_vocals"}
@@ -390,6 +396,8 @@ def make_plan(mode: str, stems: set[str], combined: set[str], extras: bool,
 def stages_for(mode: str, plan: Plan | None = None) -> list[Stage]:
     plan = plan or Plan()
     st = [Stage("prep", "Preparando audio")]
+    if plan.click:
+        st.append(Stage("click", "Buscando un click grabado en el audio (y sacándolo de las pistas)"))
     if mode == "fast":
         if plan.full:
             st.append(Stage("mega", "Separando voces, bajo, guitarra, piano, percusión, sintes, cuerdas, metales y vientos (MVSep Mega 53)"))
@@ -1020,6 +1028,53 @@ def run_extras(r: "Runner", instrumental: Path, xdir: Path, n: int,
     return out
 
 
+def find_click(input_wav: Path, work_dir: Path, progress) -> tuple[dict | None, Path]:
+    """Si la grabación trae un click (el metrónomo de los músicos se coló), se saca de la
+    mezcla antes de separar: así no se reparte por todas las pistas. -> (click, entrada)"""
+    try:
+        import clicks
+        import structure
+
+        device = "cuda" if DEVICE_KIND == "cuda" else "cpu"
+        beats = structure.beat_grid(input_wav, device).beats
+        progress(0.3)
+        mix = read(input_wav)
+        info = clicks.detect(mix, beats)
+        if not info.found:
+            log.info("Sin click grabado (%s)", info.reason)
+            return None, input_wav
+        log.info("Click grabado: %s, tonos %s", info.channel, [round(f) for f in info.tones])
+        track, clean = clicks.remove(mix, info)
+        progress(0.9)
+        return ({"info": info, "track": track},
+                write(work_dir / "input_sin_click.wav", clean))
+    except Exception as e:  # sin click, la separación sigue como siempre
+        if type(e).__name__ == "JobCancelled":
+            raise
+        log.warning("No se pudo buscar el click grabado: %s", e)
+        return None, input_wav
+    finally:
+        _free_memory()
+
+
+def clean_click_from_stems(out: dict[str, Path], click: dict, work_dir: Path, progress) -> Path:
+    """Lo que quede del click en cada pista (donde aún se note) pasa a la pista «Click
+    grabado». La suma de todas sigue siendo la mezcla original exacta."""
+    import clicks
+
+    info, track = click["info"], click["track"]
+    keys = [k for k in out if not k.startswith("_") and not k.startswith("x_") and k != "click"]
+    for i, k in enumerate(keys):
+        x = read(out[k])
+        if clicks.present_in(x, info) > 3.0:
+            t, c = clicks.remove(x, info)
+            out[k] = write(work_dir / f"{k}_sin_click.wav", c)
+            track = track + _fit(t, len(track))
+            log.info("click quitado también de «%s»", k)
+        progress((i + 1) / max(1, len(keys)))
+    return write(work_dir / "click.wav", track)
+
+
 def run_structure(r: "Runner", input_wav: Path, work_dir: Path, progress) -> None:
     """Tempo, compás, tono y partes -> work_dir/structure.json (lo lee app.py).
 
@@ -1101,8 +1156,15 @@ def run_pipeline(
         return _Ctx()
 
     try:
+        click = None
+        if plan.click:
+            with stage("click"):
+                click, input_wav = find_click(input_wav, work_dir, progress)
         out = _run_stages(mode, input_wav, work_dir, model_dir, on_stage, on_progress, plan,
                           r, stage, final, workers, gpu2)
+        if click is not None:
+            with stage("click"):
+                out["click"] = clean_click_from_stems(out, click, work_dir, progress)
         add_derived(out, plan.derived, work_dir)
         if plan.structure:
             with stage("structure"):

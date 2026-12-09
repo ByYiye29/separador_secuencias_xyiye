@@ -55,6 +55,8 @@ DEVICE = sp.device_name()
 # Permitir que "Enviar a LibreTracks" abra el paquete en este equipo (solo para peticiones locales)
 # Tempo, compás, tono y partes de la canción en el paquete (notebook «Estructura»).
 STRUCTURE_DEFAULT = os.environ.get("STEM_STRUCTURE", "0").lower() in ("1", "true", "yes", "on")
+# Buscar un click grabado en el audio y sacarlo de las pistas (por defecto con la calidad «ultra»).
+CLICK_DEFAULT = os.environ.get("STEM_CLICK", "1" if sp.ULTRA else "0").lower() in ("1", "true", "yes", "on")
 OPEN_ENABLED = os.environ.get("STEM_OPEN_LIBRETRACKS", "1") not in ("0", "false", "no")
 # Anuncios de la voz guía con IA (cuaderno «Voz IA»): F5-TTS en su propio Python.
 VOICE_CUES = os.environ.get("STEM_VOICE_CUES", "0").lower() in ("1", "true", "yes", "on")
@@ -358,6 +360,10 @@ def output_plan(opts: JobOptions, produced: dict[str, Path]) -> list[dict]:
             items.append({"key": c, "kind": "combined", "label": es, "name_es": es, "name_en": en,
                           "group": "combined", "color": color, "hint": "suma exacta de " + ", ".join(
                               sp.STEMS[p][0] if p in sp.STEMS else "mezcla − voces" for p in src), "sources": src})
+    if "click" in produced:  # solo si la grabación lo traía
+        label, group, color = sp.STEMS["click"]
+        items.append({"key": "click", "kind": "stem", "label": label, "name_es": label, "name_en": sp.LABELS_EN["click"],
+                      "group": group, "color": color, "hint": sp.HINTS.get("click", ""), "sources": ["click"]})
     if opts.extras:
         for name, (es, en) in sp.EXTRAS.items():
             k = sp.extra_key(name)
@@ -387,6 +393,7 @@ LT_GROUP_NAMES = {
     "drums": ("Batería", "Drums"), "percussion": ("Percusión", "Percussion"),
     "fx": ("Efectos", "FX"), "combined": ("Combinadas", "Combined"),
     "extras": ("Instrumentos individuales", "Individual instruments"),
+    "guide": ("Click y guía", "Click & guide"),
 }
 
 
@@ -432,6 +439,8 @@ def build_ltpkg(job: dict, jd: Path, out_path: Path) -> Path:
 
     def overlaps(s: dict) -> bool:
         kind = s.get("kind", "stem")
+        if s["key"] == "click":  # el click grabado: se puede escuchar, pero entra silenciado
+            return True
         if kind == "extra":
             return True
         if s["key"] in sp.DERIVED:  # overhead/guitarra L-R: suenan doble con sus pistas de origen
@@ -665,6 +674,7 @@ def _error_text(error: BaseException) -> str:
 def _plan(opts: "JobOptions") -> sp.Plan:
     plan = sp.make_plan(opts.mode, set(opts.stems), set(opts.combined), opts.extras, opts.extras_list)
     plan.structure = bool(opts.structure)
+    plan.click = CLICK_DEFAULT and opts.mode == "max"
     return plan
 
 

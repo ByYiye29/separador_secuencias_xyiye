@@ -129,6 +129,8 @@ class JobOptions(BaseModel):
     number_prefix: bool = Field(True, description="Anteponer el número de pista: '03 Bajo'")
     song_prefix: bool = Field(True, description="Anteponer el nombre de la canción: 'Canción - 03 Bajo'")
     include_silent: bool = Field(False, description="Incluir en ZIP/manifiesto las pistas casi vacías")
+    auto_mono: bool = Field(False, description="Guardar en mono las pistas que ya son mono (los dos lados iguales: "
+                            "bajo, bombo, voz…): suenan igual y pesan la mitad")
     title: str | None = Field(None, description="Nombre de la canción (por defecto, el del archivo)")
     structure: bool | None = Field(None, description="Analizar tempo (siguiendo al baterista), compás, tono y partes "
                                    "para el paquete de LibreTracks. null = según STEM_STRUCTURE")
@@ -526,6 +528,24 @@ EXPORT_WORKERS = max(1, int(os.environ.get("STEM_EXPORT_WORKERS", "0")) or min(4
 EAGER_PREVIEWS = os.environ.get("STEM_PREVIEWS", "0") == "1"
 
 
+# Una pista «es mono» si su diferencia entre lados queda por debajo de esto respecto al centro
+# (-40 dB: un 1 %, inaudible). Las de una mezcla estéreo normal tienen -18 a -30 dB: se quedan
+# en estéreo; el bajo, el bombo o la voz principal suelen estar por debajo de -45 dB.
+MONO_SIDE_DB = float(os.environ.get("STEM_MONO_SIDE_DB", "-40"))
+
+
+def is_mono(audio: np.ndarray) -> bool:
+    if audio.ndim < 2 or audio.shape[1] < 2:
+        return True
+    mid = (audio[:, 0] + audio[:, 1]) * 0.5
+    side = (audio[:, 0] - audio[:, 1]) * 0.5
+    rm = float(np.sqrt(np.mean(np.square(mid)))) if mid.size else 0.0
+    rs = float(np.sqrt(np.mean(np.square(side)))) if side.size else 0.0
+    if rm < 1e-6:
+        return rs < 1e-6  # silencio
+    return 20 * np.log10(max(rs, 1e-12) / rm) < MONO_SIDE_DB
+
+
 def export_tracks(opts: "JobOptions", produced: dict, mix: Path, out: Path, job: dict,
                   check_cancel=lambda: None, on_progress=lambda f: None) -> tuple[list[dict], float, float]:
     """Guarda cada pista en el formato pedido y su forma de onda, varias a la vez.
@@ -571,6 +591,9 @@ def export_tracks(opts: "JobOptions", produced: dict, mix: Path, out: Path, job:
                 audio = soxr.resample(audio, 44100, opts.sample_rate, quality="VHQ").astype(np.float32)
             if fmt["subtype"] != "FLOAT":
                 audio = np.clip(audio, -1.0, 1.0)
+            mono = bool(opts.auto_mono and is_mono(audio))
+            if mono:  # los dos lados iguales: uno solo (suena igual, pesa la mitad)
+                audio = audio.mean(axis=1, keepdims=True)
             sf.write(str(out / f"{it['key']}.{fmt['ext']}"), audio, opts.sample_rate,
                      format=fmt["format"], subtype=fmt["subtype"])
             del audio
@@ -585,7 +608,7 @@ def export_tracks(opts: "JobOptions", produced: dict, mix: Path, out: Path, job:
                 on_progress(done["n"] / max(1, len(items)))
             return {
                 "key": it["key"], "kind": it["kind"], "label": it["label"], "name": name, "hint": it["hint"],
-                "group": it["group"], "color": it["color"], "ext": fmt["ext"],
+                "group": it["group"], "color": it["color"], "ext": fmt["ext"], "channels": 1 if mono else 2,
                 "silent": peak < 0.01 or rms < 0.0015, "rms_db": round(20 * np.log10(max(rms, 1e-9)), 1),
             }
 
